@@ -140,6 +140,8 @@ GeminiIris/
 ├── mcp_config.json             # 零硬编码可移植 MCP 配置 (${PLUGIN_ROOT}/${PLUGIN_DATA})
 ├── hooks.json                  # Antigravity 生命周期钩子配置
 ├── docs/                       # README 展示图
+├── example/
+│   └── AGENTS.md.example       # 配套 Iris 人设全局规则模板（复制到 ~/.gemini/AGENTS.md 即可生效）
 ├── assets/
 │   ├── video/green_*.mp4       # 23 条 720p 绿幕动画素材
 │   ├── anchors/P_Green_*.jpg   # 11 张关键帧原图（便携包仅含运行时兜底帧 P_Green_Idle.jpg）

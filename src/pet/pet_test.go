@@ -235,3 +235,51 @@ func TestAudioPlayerWAVPlayback(t *testing.T) {
 		t.Fatalf("expected >=7 WAV cues, found %d", count)
 	}
 }
+
+func TestManualBehaviorResumesWorkingAfterInteract(t *testing.T) {
+	tmpDir := t.TempDir()
+	p := newPetController(tmpDir, tmpDir, "http://127.0.0.1:47921", 1.25)
+
+	// 1. Companion puts Iris into active "working" state.
+	p.handleCompanionEvent(sseStateEvent{Seq: 1, State: "working", Reason: "pre_tool"})
+	p.mu.RLock()
+	if p.serverState != "working" || p.currentState != "working" {
+		t.Fatalf("expected working state, got server=%q cur=%q", p.serverState, p.currentState)
+	}
+	p.mu.RUnlock()
+
+	// 2. User manually clicks "peek_window_top" while Working -> serverState MUST stay "working"!
+	p.executeAction("behavior", "peek_window_top")
+	p.setBehavior("peek_window_top", false, "")
+	p.mu.RLock()
+	if p.serverState != "working" {
+		t.Fatalf("manual behavior clobbered serverState: got %q, want working", p.serverState)
+	}
+	if p.shouldAutoResumeActiveStateLocked(time.Now()) {
+		t.Fatalf("should NOT auto-resume immediately while user just interacted")
+	}
+	// 3. After 16 seconds with no further interaction -> MUST auto-resume Working!
+	if !p.shouldAutoResumeActiveStateLocked(time.Now().Add(16 * time.Second)) {
+		t.Fatalf("expected auto-resume after 16s of inactivity while serverState=working")
+	}
+	p.mu.RUnlock()
+
+	// 4. Returning home restores currentState = "working" immediately!
+	p.returnHome(false)
+	p.mu.RLock()
+	if p.behavior != "home" || p.currentState != "working" {
+		t.Fatalf("after returnHome: behavior=%q currentState=%q, want home/working", p.behavior, p.currentState)
+	}
+	p.mu.RUnlock()
+
+	// 5. While idle, manual dock must NOT auto-resume (respects user pin on window top).
+	p.handleCompanionEvent(sseStateEvent{Seq: 2, State: "idle", Reason: "done_settle"})
+	p.setBehavior("peek_window_top", false, "")
+	p.mu.Lock()
+	p.manualDock = true
+	resumedIdle := p.shouldAutoResumeActiveStateLocked(time.Now().Add(60 * time.Second))
+	p.mu.Unlock()
+	if resumedIdle {
+		t.Fatalf("manual dock during idle should NOT auto-resume")
+	}
+}

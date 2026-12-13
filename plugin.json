@@ -1,7 +1,7 @@
 {
   "name": "iris-companion",
   "displayName": "GeminiIris Companion",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Frameless transparent live desktop pet & Antigravity companion for Iris — pure-Go native Win32 + Media Foundation engine (~60 MB RAM, zero WebView2), silhouette 4x RGSS chroma-key, starlight magic teleport, window-top auto-scaling perch, 6-zone L2D touch reactions, Antigravity lifecycle hooks, and bilingual Mandarin/German audio cues.",
   "logo": "assets/logo.jpg",
   "suggestedPrompts": [

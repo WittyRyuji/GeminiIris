@@ -153,7 +153,8 @@ type PetController struct {
 	selfName      string
 	userName      string
 
-	currentState     string
+	serverState      string // true Antigravity agent state from SSE ("idle"|"working"|"asking"|"error"|"done")
+	currentState     string // active display state (temporarily "idle" during manual stroll/peek)
 	currentPose      string
 	lastStateSeq     uint64
 	lastStateEv      sseStateEvent
@@ -232,6 +233,7 @@ func newPetController(pluginRoot, dataDir, companionURL string, dpiScale float64
 		strollEnabled: true,
 		audioEnabled:  true,
 		visible:       true,
+		serverState:   "idle",
 		currentState:  "idle",
 		currentPose:   "idle",
 		lastStateEv:   sseStateEvent{Seq: 0, State: "idle", Detail: "待机中"},
@@ -620,7 +622,19 @@ func (p *PetController) executeAction(action, value string) {
 		}
 	case "behavior":
 		p.mu.Lock()
+		p.lastUserInteract = time.Now()
 		prevSt := p.currentState
+		if value == "home" {
+			if p.serverState != "" && p.serverState != "done" {
+				p.currentState = p.serverState
+			} else {
+				p.currentState = "idle"
+			}
+			p.mu.Unlock()
+			go p.returnHome(false)
+			return
+		}
+		// Temporarily enter idle display mode for manual stroll/peek WITHOUT clobbering p.serverState!
 		p.currentState = "idle"
 		p.mu.Unlock()
 		if prevSt != "idle" {
@@ -840,6 +854,9 @@ func (p *PetController) applyAnimGraph() {
 				p.behavior = "home"
 				p.currentPose = "idle"
 				p.flipX = false
+				if p.serverState != "" && p.serverState != "done" {
+					p.currentState = p.serverState
+				}
 				curSt := p.currentState
 				p.mu.Unlock()
 				if curSt == "idle" {
@@ -852,6 +869,9 @@ func (p *PetController) applyAnimGraph() {
 			}
 			p.mu.Lock()
 			p.behavior = "home"
+			if p.serverState != "" && p.serverState != "done" {
+				p.currentState = p.serverState
+			}
 			p.mu.Unlock()
 		case "peek_right", "peek_left":
 			p.video.SetMixDuration(180 * time.Millisecond)
@@ -911,9 +931,20 @@ func (p *PetController) applyAnimGraph() {
 		if p.playVideoClip("green_working_to_done_idle", false, 1.25, false, func() {
 			p.mu.Lock()
 			p.currentPose = "idle"
-			p.currentState = "idle"
+			if p.serverState == "done" {
+				p.serverState = "idle"
+			}
+			p.currentState = p.serverState
+			if p.currentState == "" {
+				p.currentState = "idle"
+			}
+			stNow := p.currentState
 			p.mu.Unlock()
-			p.playVideoClip("green_idle_loop", true, 1.0, false, nil)
+			if stNow == "idle" {
+				p.playVideoClip("green_idle_loop", true, 1.0, false, nil)
+			} else {
+				p.applyAnimGraph()
+			}
 		}) {
 			p.mu.Lock()
 			p.currentPose = "idle"
@@ -922,7 +953,13 @@ func (p *PetController) applyAnimGraph() {
 		}
 		p.mu.Lock()
 		p.currentPose = "idle"
-		p.currentState = "idle"
+		if p.serverState == "done" {
+			p.serverState = "idle"
+		}
+		p.currentState = p.serverState
+		if p.currentState == "" {
+			p.currentState = "idle"
+		}
 		p.mu.Unlock()
 	case "asking":
 		if pose == "idle" {
@@ -1074,6 +1111,10 @@ func (p *PetController) setBehavior(beh string, flipX bool, mood string) {
 	p.flipX = flipX
 	if mood != "" {
 		p.peekMood = mood
+	}
+	// Returning home always restores the live Antigravity server state (e.g. resume Working!).
+	if beh == "home" && p.serverState != "" && p.serverState != "done" {
+		p.currentState = p.serverState
 	}
 	p.uiDirty = true
 	p.mu.Unlock()
@@ -1276,6 +1317,9 @@ func (p *PetController) returnHome(resetToCorner bool) {
 	prev := p.behavior
 	p.manualDock = false
 	p.perchTargetHwnd = 0
+	if p.serverState != "" && p.serverState != "done" {
+		p.currentState = p.serverState
+	}
 	if resetToCorner {
 		p.hasHome = false
 		p.savePrefsLocked()
@@ -1283,9 +1327,15 @@ func (p *PetController) returnHome(resetToCorner bool) {
 	p.mu.Unlock()
 	p.setRenderScale(1.0)
 	if resetToCorner || prev != "home" {
-		hx, hy := p.homePosition()
-		go p.teleportTo(gen, hx, hy, "home", false, "curious")
+		if p.win != nil && p.win.HWND() != 0 {
+			hx, hy := p.homePosition()
+			go p.teleportTo(gen, hx, hy, "home", false, "curious")
+			return
+		}
+		p.setBehavior("home", false, "curious")
+		return
 	}
+	p.applyAnimGraph()
 }
 
 func clamp01(v float64) float64 {
@@ -1535,8 +1585,19 @@ func (p *PetController) triggerBehavior(kind string, manual bool) {
 	}
 }
 
+// shouldAutoResumeActiveStateLocked reports whether a temporary manual dock/peek during an
+// active Antigravity state (working/asking/error) should automatically teleport back home
+// once the user stops interacting for >= 15 seconds.
+func (p *PetController) shouldAutoResumeActiveStateLocked(now time.Time) bool {
+	activeServer := p.serverState == "working" || p.serverState == "asking" || p.serverState == "error"
+	if !activeServer || p.behavior == "home" || !p.visible || p.dragging || p.menu.Open {
+		return false
+	}
+	return now.Sub(p.lastUserInteract) >= 15*time.Second && now.Sub(p.lastUserDrag) >= 15*time.Second
+}
+
 func (p *PetController) startBehaviorLoop() {
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -1546,8 +1607,17 @@ func (p *PetController) startBehaviorLoop() {
 		}
 		now := time.Now()
 		p.mu.Lock()
+		// 1. If Antigravity is still actively Working/Asking/Error and the user temporarily
+		//    docked/played with Iris, return home & resume the active state 15s after interaction stops!
+		if p.shouldAutoResumeActiveStateLocked(now) {
+			p.mu.Unlock()
+			p.returnHome(false)
+			continue
+		}
+
+		// 2. Otherwise handle normal autonomous idle behaviors when serverState == "idle".
 		due := !now.Before(p.nextAutoAt)
-		canAct := p.strollEnabled && p.visible && p.currentState == "idle" &&
+		canAct := p.strollEnabled && p.visible && p.serverState == "idle" && p.currentState == "idle" &&
 			!p.manualDock && !p.dragging && !p.menu.Open &&
 			now.Sub(p.lastUserDrag) >= 25*time.Second &&
 			now.Sub(p.lastUserInteract) >= 60*time.Second
@@ -2096,13 +2166,11 @@ func (p *PetController) handleCompanionEvent(ev sseStateEvent) {
 	if st == "" {
 		st = "idle"
 	}
+	p.serverState = st
 	p.currentState = st
 	p.lastStateEv = ev
 	beh := p.behavior
 	audioOn := p.audioEnabled
-	if st != "idle" {
-		p.behavior = "home"
-	}
 	p.mu.Unlock()
 
 	if st != "idle" {

@@ -242,17 +242,11 @@ func (ls *LocalServer) handleHook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid payload"})
 		return
 	}
-	st, reason, toolName, detail, ok := MapHookToState(req.Event, req.Payload)
-	if !ok {
-		writeJSON(w, http.StatusOK, map[string]any{"ignored": true})
+	ev, changed := ls.hub.ApplyHook(req.Event, req.Payload)
+	if !changed {
+		writeJSON(w, http.StatusOK, map[string]any{"ignored": true, "state": ev.State})
 		return
 	}
-	var question string
-	var options []string
-	if st == StateAsking {
-		question, options = ExtractAskQuestion(req.Payload)
-	}
-	ev := ls.hub.PublishWithAsk(st, reason, toolName, detail, question, options)
 	writeJSON(w, http.StatusOK, ev)
 }
 

@@ -61,6 +61,7 @@ func TestMapHookToState(t *testing.T) {
 			wantOK:    false,
 		},
 		{name: "stop_normal_done", event: "Stop", payload: HookPayload{TerminationReason: "NO_TOOL_CALL", FullyIdle: true}, wantState: StateDone, wantOK: true},
+		{name: "stop_background_running_stays_working", event: "Stop", payload: HookPayload{TerminationReason: "NO_TOOL_CALL", FullyIdle: false}, wantState: StateWorking, wantOK: true},
 		{name: "stop_error", event: "Stop", payload: HookPayload{TerminationReason: "ERROR", Error: "boom"}, wantState: StateError, wantOK: true},
 		{name: "stop_user_canceled", event: "Stop", payload: HookPayload{TerminationReason: "USER_CANCELED"}, wantState: StateIdle, wantOK: true},
 	}
@@ -75,6 +76,47 @@ func TestMapHookToState(t *testing.T) {
 				t.Fatalf("state=%q, want %q", st, tc.wantState)
 			}
 		})
+	}
+}
+
+func TestApplyHookPreventsPrematureDone(t *testing.T) {
+	hub := NewCompanionHub(t.TempDir(), t.TempDir())
+	hub.doneDebounceIn = 70 * time.Millisecond
+	hub.doneSettleIn = 200 * time.Millisecond
+
+	// 1. Mid-turn progress message while background tasks run (fullyIdle=false) must NOT trigger Done.
+	hub.ApplyHook("PreInvocation", HookPayload{ConversationID: "main"})
+	if hub.Current().State != StateWorking {
+		t.Fatalf("expected working, got %s", hub.Current().State)
+	}
+	hub.ApplyHook("Stop", HookPayload{ConversationID: "main", TerminationReason: "NO_TOOL_CALL", FullyIdle: false})
+	time.Sleep(110 * time.Millisecond)
+	if hub.Current().State != StateWorking {
+		t.Fatalf("fullyIdle=false Stop prematurely left working: got %s", hub.Current().State)
+	}
+
+	// 2. Subagent Stop while main conversation is still active must NOT trigger Done.
+	hub.ApplyHook("PreInvocation", HookPayload{ConversationID: "sub-1"})
+	hub.ApplyHook("Stop", HookPayload{ConversationID: "sub-1", TerminationReason: "NO_TOOL_CALL", FullyIdle: true})
+	time.Sleep(110 * time.Millisecond)
+	if hub.Current().State != StateWorking {
+		t.Fatalf("subagent Stop while main active prematurely left working: got %s", hub.Current().State)
+	}
+
+	// 3. Stop followed rapidly by PreInvocation within debounce window cancels pending Done silently.
+	hub.ApplyHook("Stop", HookPayload{ConversationID: "main", TerminationReason: "NO_TOOL_CALL", FullyIdle: true})
+	time.Sleep(25 * time.Millisecond)
+	hub.ApplyHook("PreInvocation", HookPayload{ConversationID: "main"})
+	time.Sleep(110 * time.Millisecond)
+	if hub.Current().State != StateWorking {
+		t.Fatalf("debounced Stop was not cancelled by immediate PreInvocation: got %s", hub.Current().State)
+	}
+
+	// 4. Genuine final Stop (fullyIdle=true, no active convs, quiet past debounce) transitions cleanly to Done.
+	hub.ApplyHook("Stop", HookPayload{ConversationID: "main", TerminationReason: "NO_TOOL_CALL", FullyIdle: true})
+	time.Sleep(120 * time.Millisecond)
+	if hub.Current().State != StateDone {
+		t.Fatalf("final Stop did not transition to Done after debounce: got %s", hub.Current().State)
 	}
 }
 

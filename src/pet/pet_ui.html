@@ -621,13 +621,18 @@ function showBubble(state, ev) {
   hideBubble();
 }
 
-// Studio WebGL2 Chroma-Key + Despill Renderer
+// Studio WebGL2 Chroma-Key + Despill Renderer (explicit low-power iGPU preference for laptops).
 const gl = canvas.getContext("webgl2", {
   alpha: true,
   premultipliedAlpha: true,
   antialias: true,
+  powerPreference: "low-power",
   preserveDrawingBuffer: false,
 });
+if (!gl) {
+  document.body.innerHTML = "<div style='padding:12px;color:#fff;background:rgba(20,18,36,.92);border-radius:10px;font-size:12px'>WebGL2 不可用，请检查显卡驱动或 WebView2 硬件加速设置。</div>";
+  throw new Error("WebGL2 unavailable");
+}
 
 const VS = `#version 300 es
 in vec2 a_pos;
@@ -861,23 +866,11 @@ const clipBlobCache = new Map();
 let walkLoopBlending = false;
 
 async function prefetchCoreVideos() {
+  // Keep only the 2 highest-frequency loops cached in RAM (~7.6 MB) to keep WebView2 memory lean;
+  // all other clips stream on-demand from local loopback in ~2ms.
   const priority = [
     "green_idle_loop",
-    "green_walk_side",
-    "green_walk_to_idle",
     "green_working_baroque_loop",
-    "green_peek_window_top",
-    "green_peek_bottom",
-    "green_peek_curious",
-    "green_peek_impatient",
-    "green_peek_bored",
-    "green_working_to_done_idle",
-    "green_touch_ears",
-    "green_touch_headpat",
-    "green_touch_chest",
-    "green_touch_hands",
-    "green_touch_tail",
-    "green_touch_legs",
   ];
   for (const key of priority) {
     const url = cfg.videos[key];
@@ -941,7 +934,7 @@ function startWarpAnim(target, ms) {
 }
 
 function resizeCanvas() {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
   const rect = canvas.getBoundingClientRect();
   const w = Math.max(1, Math.round(rect.width * dpr));
   const h = Math.max(1, Math.round(rect.height * dpr));
@@ -1052,7 +1045,21 @@ function pushHitMask(now) {
   }).catch(() => {});
 }
 
+let isPageHidden = false;
+document.addEventListener("visibilitychange", () => {
+  isPageHidden = document.hidden;
+  if (isPageHidden) {
+    if (activeSource instanceof HTMLVideoElement) activeSource.pause();
+    if (nextSource instanceof HTMLVideoElement) nextSource.pause();
+  } else {
+    if (activeSource instanceof HTMLVideoElement) activeSource.play().catch(() => {});
+    forceRedraw = true;
+    requestAnimationFrame(renderLoop);
+  }
+});
+
 function renderLoop(now) {
+  if (isPageHidden) return;
   resizeCanvas();
   let dirty = forceRedraw;
   if (Math.abs(curScale - targetScale) > 0.002) {
@@ -1097,7 +1104,12 @@ function renderLoop(now) {
     dirty = true;
     m = Math.min(1.0, (now - mixStart) / mixDuration);
     if (m >= 1.0) {
-      if (activeSource instanceof HTMLVideoElement && activeSource !== nextSource) activeSource.pause();
+      if (activeSource instanceof HTMLVideoElement && activeSource !== nextSource) {
+        activeSource.pause();
+        // Release inactive video decoder buffer promptly to keep renderer memory low.
+        activeSource.removeAttribute("src");
+        activeSource.load();
+      }
       activeSource = nextSource;
       keyActive = keyNext;
       flipActive = flipNext;

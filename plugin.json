@@ -1,7 +1,7 @@
 {
   "name": "iris-companion",
   "displayName": "GeminiIris Companion",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Frameless transparent 3D cel-shaded live desktop pet & Antigravity companion for Iris — featuring real-time WebGL2 chroma-key + RGSS antialiasing, starlight magic teleport, window-top auto-scaling perch, Azur-Lane-style L2D touch reactions, Antigravity lifecycle hooks, and bilingual Mandarin/German audio cues.",
   "logo": "assets/logo.jpg",
   "suggestedPrompts": [

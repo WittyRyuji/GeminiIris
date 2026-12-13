@@ -54,15 +54,18 @@ type AssetManifest struct {
 // CompanionHub coordinates live companion state, preferences, history, and SSE subscribers.
 // CompanionHub 协调伴随窗实时状态、用户偏好、历史记录与 SSE 订阅者分发。
 type CompanionHub struct {
-	mu           sync.RWMutex
-	current      StateEvent
-	history      []StateEvent
-	doneTimer    *time.Timer
-	doneSettleIn time.Duration
-	prefs        UserPrefs
-	prefsPath    string
-	pluginRoot   string
-	subs         map[chan StateEvent]struct{}
+	mu               sync.RWMutex
+	current          StateEvent
+	history          []StateEvent
+	doneTimer        *time.Timer
+	pendingDoneTimer *time.Timer
+	doneSettleIn     time.Duration
+	doneDebounceIn   time.Duration
+	activeConvs      map[string]bool
+	prefs            UserPrefs
+	prefsPath        string
+	pluginRoot       string
+	subs             map[chan StateEvent]struct{}
 }
 
 // NewCompanionHub initializes a hub rooted at pluginRoot with persistent state under dataDir.
@@ -76,9 +79,11 @@ func NewCompanionHub(pluginRoot, dataDir string) *CompanionHub {
 		Timestamp: time.Now().UnixMilli(),
 	}
 	h := &CompanionHub{
-		current:      initial,
-		history:      []StateEvent{initial},
-		doneSettleIn: 4800 * time.Millisecond,
+		current:        initial,
+		history:        []StateEvent{initial},
+		doneSettleIn:   4800 * time.Millisecond,
+		doneDebounceIn: 1800 * time.Millisecond,
+		activeConvs:    make(map[string]bool),
 		prefs: UserPrefs{
 			AudioEnabled:   true,
 			WhisperEnabled: true,
@@ -176,6 +181,10 @@ func (h *CompanionHub) PublishWithAsk(state CompanionState, reason, toolName, de
 	if h.doneTimer != nil {
 		h.doneTimer.Stop()
 		h.doneTimer = nil
+	}
+	if h.pendingDoneTimer != nil {
+		h.pendingDoneTimer.Stop()
+		h.pendingDoneTimer = nil
 	}
 	ev := StateEvent{
 		Seq:       h.current.Seq + 1,
@@ -316,11 +325,13 @@ func (h *CompanionHub) ScanManifest(baseURL string) AssetManifest {
 // HookPayload captures relevant camelCase fields from Antigravity lifecycle hook stdin JSON.
 // HookPayload 提取 Antigravity 生命周期 Hook 标准输入中的关键 camelCase 字段。
 type HookPayload struct {
-	HookEventName     string `json:"hookEventName"`
-	TerminationReason string `json:"terminationReason"`
-	Error             string `json:"error"`
-	FullyIdle         bool   `json:"fullyIdle"`
-	ToolCall          *struct {
+	ConversationID     string `json:"conversationId"`
+	HookEventName      string `json:"hookEventName"`
+	TerminationReason  string `json:"terminationReason"`
+	Error              string `json:"error"`
+	FullyIdle          bool   `json:"fullyIdle"`
+	ContinuationActive bool   `json:"continuationActive"`
+	ToolCall           *struct {
 		Name string          `json:"name"`
 		Args json.RawMessage `json:"args,omitempty"`
 	} `json:"toolCall"`
@@ -386,10 +397,95 @@ func MapHookToState(eventName string, payload HookPayload) (CompanionState, stri
 		if strings.EqualFold(payload.TerminationReason, "USER_CANCELED") {
 			return StateIdle, "user_canceled", "", "已取消", true
 		}
+		// If background tasks or subagents are still running (fullyIdle == false), stay Working instead of prematurely saying Done!
+		// 当存在后台任务或子代理仍在运行（fullyIdle == false）时，保持推演态而非误报本轮完成。
+		if !payload.FullyIdle {
+			return StateWorking, "background_running", "", "后台任务执行中…", true
+		}
 		return StateDone, "turn_complete", "", "本轮已完成", true
 	default:
 		return "", "", "", "", false
 	}
+}
+
+// ApplyHook processes a lifecycle hook with multi-conversation tracking and Done debouncing so
+// mid-turn progress updates or subagent completions never trigger a premature "Done" animation.
+// ApplyHook 结合多会话活跃跟踪与 1.8s 完成防抖处理 Hook，防止流式中途汇报或子代理收尾误触「做好啦」。
+func (h *CompanionHub) ApplyHook(eventName string, payload HookPayload) (StateEvent, bool) {
+	st, reason, toolName, detail, ok := MapHookToState(eventName, payload)
+	if !ok {
+		return h.Current(), false
+	}
+
+	convKey := strings.TrimSpace(payload.ConversationID)
+	if convKey == "" {
+		convKey = "_default"
+	}
+
+	switch st {
+	case StateWorking:
+		h.mu.Lock()
+		h.activeConvs[convKey] = true
+		if h.pendingDoneTimer != nil {
+			h.pendingDoneTimer.Stop()
+			h.pendingDoneTimer = nil
+		}
+		alreadyWorking := h.current.State == StateWorking && (reason == "thinking" || reason == "background_running")
+		cur := h.current
+		h.mu.Unlock()
+		if alreadyWorking {
+			return cur, false
+		}
+		return h.Publish(StateWorking, reason, toolName, detail), true
+
+	case StateAsking:
+		q, opts := ExtractAskQuestion(payload)
+		return h.PublishWithAsk(StateAsking, reason, toolName, detail, q, opts), true
+
+	case StateError:
+		h.mu.Lock()
+		delete(h.activeConvs, convKey)
+		h.mu.Unlock()
+		return h.Publish(StateError, reason, toolName, detail), true
+
+	case StateIdle:
+		h.mu.Lock()
+		delete(h.activeConvs, convKey)
+		h.mu.Unlock()
+		return h.Publish(StateIdle, reason, toolName, detail), true
+
+	case StateDone:
+		h.mu.Lock()
+		delete(h.activeConvs, convKey)
+		stillActive := len(h.activeConvs) > 0
+		if h.pendingDoneTimer != nil {
+			h.pendingDoneTimer.Stop()
+			h.pendingDoneTimer = nil
+		}
+		debounce := h.doneDebounceIn
+		cur := h.current
+		if stillActive {
+			h.mu.Unlock()
+			return cur, false
+		}
+		if debounce <= 0 {
+			h.mu.Unlock()
+			return h.Publish(StateDone, reason, toolName, detail), true
+		}
+		h.pendingDoneTimer = time.AfterFunc(debounce, func() {
+			h.mu.RLock()
+			busy := len(h.activeConvs) > 0 || h.current.State != StateWorking
+			h.mu.RUnlock()
+			if busy {
+				return
+			}
+			h.Publish(StateDone, reason, toolName, detail)
+		})
+		h.mu.Unlock()
+		return cur, false
+	}
+
+	return h.Publish(st, reason, toolName, detail), true
 }
 
 func truncateDetail(s string, max int) string {

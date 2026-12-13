@@ -1,12 +1,3 @@
-﻿<#
-.SYNOPSIS
-  One-click installer for GeminiIris Desktop Pet & Antigravity Companion Plugin (Windows 10/11).
-.DESCRIPTION
-  Works in 3 modes automatically:
-  1. Remote one-liner:  irm https://raw.githubusercontent.com/WittyRyuji/GeminiIris/main/scripts/install.ps1 | iex
-  2. Portable release:  .\install.ps1  (next to iris-companion\ inside extracted release zip)
-  3. Git repo source:   .\scripts\install.ps1
-#>
 param(
   [string]$Repo = "WittyRyuji/GeminiIris",
   [string]$Tag = "latest",
@@ -14,7 +5,19 @@ param(
   [switch]$NoLaunch
 )
 
+# GeminiIris Desktop Pet & Antigravity Companion One-Click Installer (Windows 10/11 x64).
+# Modes:
+#   1. Remote one-liner:  irm https://raw.githubusercontent.com/WittyRyuji/GeminiIris/main/scripts/install.ps1 | iex
+#   2. Portable release:  .\install.ps1  (next to iris-companion\ inside extracted release zip)
+#   3. Git repo source:   .\scripts\install.ps1
+
 $ErrorActionPreference = "Stop"
+
+try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {
+  # Ignore on PowerShell 7+ / systems where TLS 1.2+ is already enforced.
+}
 
 if (-not $InstallDir) {
   $InstallDir = Join-Path $env:USERPROFILE ".gemini\config\plugins\iris-companion"
@@ -29,7 +32,6 @@ function Copy-PluginTree([string]$SourcePluginDir, [string]$TargetDir) {
   New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
   New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir "bin") | Out-Null
 
-  # Copy root manifests
   foreach ($f in @("plugin.json", "mcp_config.json", "hooks.json", "README.md")) {
     $srcFile = Join-Path $SourcePluginDir $f
     if (Test-Path $srcFile) {
@@ -37,21 +39,17 @@ function Copy-PluginTree([string]$SourcePluginDir, [string]$TargetDir) {
     }
   }
 
-  # Copy assets (25 green 720p videos, 11 green anchors, 7 WAVs, logo, companion.html)
   $srcAssets = Join-Path $SourcePluginDir "assets"
-  $dstAssets = Join-Path $TargetDir "assets"
   if (Test-Path $srcAssets) {
     Copy-Item -Path $srcAssets -Destination $TargetDir -Recurse -Force
   }
 
-  # Copy iris-pet.exe cleanly
   $srcPet = Join-Path $SourcePluginDir "bin\iris-pet.exe"
   if (-not (Test-Path $srcPet)) {
     throw "Missing binary: $srcPet"
   }
   Copy-Item -Path $srcPet -Destination (Join-Path $TargetDir "bin\iris-pet.exe") -Force
 
-  # Swap iris-companion.exe safely even if Antigravity currently holds a lock on the old binary
   $srcComp = Join-Path $SourcePluginDir "bin\iris-companion.exe"
   $dstComp = Join-Path $TargetDir "bin\iris-companion.exe"
   if (-not (Test-Path $srcComp)) {
@@ -75,7 +73,6 @@ Write-Host "   GeminiIris Desktop Pet & AGY Installer" -ForegroundColor Cyan
 Write-Host "=============================================" -ForegroundColor Magenta
 Write-Host "Target plugin dir: $InstallDir" -ForegroundColor Gray
 
-# Detect local source folder (portable zip or cloned git repo) vs remote download mode
 $LocalSource = ""
 if ($PSScriptRoot) {
   $PortableSibling = Join-Path $PSScriptRoot "iris-companion"
@@ -97,6 +94,7 @@ if ($PSScriptRoot) {
 }
 
 $TempDir = ""
+$prevProgress = $ProgressPreference
 try {
   if ($LocalSource) {
     Write-Host "Installing from local bundle: $LocalSource" -ForegroundColor Cyan
@@ -121,12 +119,17 @@ try {
     $ZipPath = Join-Path $TempDir $ZipAsset.name
 
     Write-Host ("Downloading {0} ({1:N1} MB)..." -f $ZipAsset.name, ($ZipAsset.size / 1MB)) -ForegroundColor Cyan
-    Invoke-WebRequest -Uri $ZipAsset.browser_download_url -OutFile $ZipPath -Headers $Headers
+    $ProgressPreference = "SilentlyContinue"
+    Invoke-WebRequest -UseBasicParsing -Uri $ZipAsset.browser_download_url -OutFile $ZipPath -Headers $Headers
 
-    # Optional SHA-256 verification when SHA256SUMS.txt is published in the release
     $SumAsset = $Release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
     if ($SumAsset) {
-      $SumText = (Invoke-WebRequest -Uri $SumAsset.browser_download_url -Headers $Headers).Content
+      $SumResp = Invoke-WebRequest -UseBasicParsing -Uri $SumAsset.browser_download_url -Headers $Headers
+      $SumText = if ($SumResp.Content -is [byte[]]) {
+        [System.Text.Encoding]::UTF8.GetString($SumResp.Content)
+      } else {
+        [string]$SumResp.Content
+      }
       $ExpectedLine = ($SumText -split "`r?`n") | Where-Object { $_ -match [Regex]::Escape($ZipAsset.name) } | Select-Object -First 1
       if ($ExpectedLine) {
         $ExpectedHash = ($ExpectedLine.Trim() -split "\s+")[0].ToUpperInvariant()
@@ -159,7 +162,7 @@ try {
   Write-Host "  1. Restart Antigravity (or refresh Plugins Manager) to enable MCP & lifecycle hooks."
   Write-Host "  2. Standalone / manual launch anytime:"
   Write-Host "     `"$InstallDir\bin\iris-pet.exe`"" -ForegroundColor Yellow
-  Write-Host "  3. Right-click Iris -> [偏好设置...] to customize %Self% / %User% names & idle frequency."
+  Write-Host "  3. Right-click Iris -> Settings to customize %Self% / %User% names & idle frequency."
   Write-Host ""
 
   if (-not $NoLaunch) {
@@ -168,6 +171,7 @@ try {
     Start-Process -FilePath $PetExe -ArgumentList "--plugin_root=`"$InstallDir`""
   }
 } finally {
+  $ProgressPreference = $prevProgress
   if ($TempDir -and (Test-Path $TempDir)) {
     Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue
   }

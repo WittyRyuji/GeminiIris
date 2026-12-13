@@ -1,0 +1,1736 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Iris</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent !important;
+    font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  canvas {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100%;
+    height: 92%;
+    display: block;
+    background: transparent;
+    cursor: grab;
+  }
+  canvas:active { cursor: grabbing; }
+  .hidden-media {
+    position: fixed;
+    left: -9999px;
+    top: -9999px;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .bubble {
+    position: fixed;
+    top: 6px;
+    left: 8px;
+    width: max-content;
+    max-width: calc(100vw - 16px);
+    min-width: 84px;
+    z-index: 20;
+    padding: 8px 10px;
+    border-radius: 14px;
+    background: rgba(24, 22, 42, 0.88);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(210, 200, 255, 0.34);
+    box-shadow: 0 8px 22px rgba(15, 14, 34, 0.34);
+    color: #f7f5ff;
+    font-size: 12px;
+    line-height: 1.4;
+    opacity: 0;
+    transform: translateY(5px) scale(0.96);
+    pointer-events: none;
+    transition: opacity 180ms ease, transform 180ms ease;
+  }
+  .bubble.show {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    pointer-events: auto;
+  }
+  .bubble::after {
+    content: "";
+    position: absolute;
+    left: var(--arrow-x, 50%);
+    bottom: -6px;
+    transform: translateX(-50%) rotate(45deg);
+    width: 10px;
+    height: 10px;
+    background: rgba(24, 22, 42, 0.88);
+    border-right: 1px solid rgba(210, 200, 255, 0.34);
+    border-bottom: 1px solid rgba(210, 200, 255, 0.34);
+  }
+  .bubble.arrow-top::after {
+    bottom: auto;
+    top: -6px;
+    border-right: none;
+    border-bottom: none;
+    border-left: 1px solid rgba(210, 200, 255, 0.34);
+    border-top: 1px solid rgba(210, 200, 255, 0.34);
+  }
+  .bubble.error {
+    border-color: rgba(251, 146, 60, 0.58);
+    background: rgba(42, 24, 24, 0.9);
+  }
+  .bubble.error::after {
+    background: rgba(42, 24, 24, 0.9);
+    border-color: rgba(251, 146, 60, 0.58);
+  }
+  .bubble.done {
+    border-color: rgba(110, 231, 183, 0.52);
+  }
+  .bubble.chat {
+    padding: 8px 11px;
+  }
+  .bubble.chat .bubble-head {
+    display: none;
+  }
+  .bubble.chat .bubble-body {
+    font-size: 12px;
+    line-height: 1.45;
+    color: #f8f6ff;
+  }
+  .bubble-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 3px;
+  }
+  .bubble-title { font-weight: 600; font-size: 12px; color: #ffffff; }
+  .bubble-close {
+    cursor: pointer;
+    border: none;
+    background: transparent;
+    color: rgba(230, 225, 255, 0.65);
+    font-size: 13px;
+    line-height: 1;
+    padding: 0 2px;
+  }
+  .bubble-close:hover { color: #ffffff; }
+  .bubble-body { font-size: 11px; color: rgba(238, 235, 255, 0.92); word-break: break-word; }
+  .bubble-sub { margin-top: 3px; font-size: 10px; font-style: italic; color: rgba(196, 181, 253, 0.82); }
+  .bubble-opts { margin-top: 6px; display: flex; flex-direction: column; gap: 4px; }
+  .opt-btn {
+    cursor: pointer;
+    text-align: left;
+    border: 1px solid rgba(196, 181, 253, 0.35);
+    background: rgba(139, 124, 246, 0.24);
+    color: #f8f6ff;
+    border-radius: 8px;
+    padding: 4px 8px;
+    font-size: 11px;
+    transition: background 140ms ease, border-color 140ms ease;
+  }
+  .opt-btn:hover { background: rgba(139, 124, 246, 0.48); border-color: rgba(224, 214, 255, 0.72); }
+
+  /* Compact menu clamped cleanly inside the pet window (never clipped!) */
+  .ctx-menu {
+    position: fixed;
+    z-index: 40;
+    width: 148px;
+    max-width: calc(100vw - 12px);
+    padding: 5px;
+    border-radius: 12px;
+    background: rgba(22, 21, 38, 0.94);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid rgba(210, 200, 255, 0.3);
+    box-shadow: 0 10px 26px rgba(10, 10, 24, 0.48);
+    display: none;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .ctx-menu.open { display: flex; }
+  .ctx-item {
+    cursor: pointer;
+    border: none;
+    background: transparent;
+    color: #f3f0ff;
+    font-size: 11px;
+    text-align: left;
+    padding: 5px 8px;
+    border-radius: 7px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .ctx-item:hover { background: rgba(139, 124, 246, 0.36); }
+  .tag {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    color: rgba(235, 232, 255, 0.75);
+  }
+  .tag.on {
+    background: rgba(124, 106, 246, 0.85);
+    color: #ffffff;
+  }
+  .ctx-sep { height: 1px; margin: 3px 5px; background: rgba(255, 255, 255, 0.12); }
+  .ctx-row { display: flex; gap: 4px; padding: 2px 4px; }
+  .ctx-row button {
+    flex: 1;
+    cursor: pointer;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(255, 255, 255, 0.08);
+    color: #f3f0ff;
+    border-radius: 6px;
+    padding: 3px 0;
+    font-size: 10px;
+  }
+  .ctx-row button:hover { background: rgba(139, 124, 246, 0.48); }
+
+  .settings-modal {
+    position: fixed;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    z-index: 50;
+    width: 192px;
+    max-width: calc(100vw - 12px);
+    padding: 10px 11px;
+    border-radius: 12px;
+    background: rgba(20, 18, 36, 0.96);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border: 1px solid rgba(196, 181, 253, 0.34);
+    box-shadow: 0 12px 30px rgba(8, 6, 22, 0.62);
+    color: #f4f2ff;
+    font-size: 11px;
+    display: none;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .settings-modal.open { display: flex; }
+  .settings-title { font-size: 12px; font-weight: 600; color: #ffffff; }
+  .settings-field { display: flex; flex-direction: column; gap: 3px; }
+  .settings-field label { font-size: 10px; color: rgba(215, 208, 255, 0.8); }
+  .settings-field input, .settings-field select {
+    width: 100%;
+    padding: 4px 6px;
+    border-radius: 6px;
+    border: 1px solid rgba(196, 181, 253, 0.28);
+    background: rgba(255, 255, 255, 0.08);
+    color: #ffffff;
+    font-size: 11px;
+    outline: none;
+  }
+  .settings-field select option { background: #1a1830; color: #ffffff; }
+  .settings-field input:focus, .settings-field select:focus { border-color: rgba(167, 139, 250, 0.85); }
+  .settings-btns { display: flex; gap: 6px; margin-top: 2px; }
+  .settings-btns button {
+    flex: 1;
+    cursor: pointer;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    background: rgba(255, 255, 255, 0.08);
+    color: #f4f2ff;
+    border-radius: 7px;
+    padding: 4px 0;
+    font-size: 11px;
+  }
+  .settings-btns button.primary {
+    background: rgba(124, 106, 246, 0.88);
+    border-color: rgba(167, 139, 250, 0.7);
+    color: #ffffff;
+    font-weight: 600;
+  }
+</style>
+</head>
+<body>
+  <canvas id="glCanvas"></canvas>
+
+  <div id="bubble" class="bubble" role="status">
+    <div class="bubble-head">
+      <span id="bubbleTitle" class="bubble-title"></span>
+      <button id="bubbleClose" class="bubble-close" type="button" title="关闭">×</button>
+    </div>
+    <div id="bubbleBody" class="bubble-body"></div>
+    <div id="bubbleSub" class="bubble-sub"></div>
+    <div id="bubbleOpts" class="bubble-opts"></div>
+  </div>
+
+  <div id="ctxMenu" class="ctx-menu" role="menu">
+    <button class="ctx-item" data-act="toggle_audio" type="button"><span>语音提醒</span><span id="mAudio" class="tag on">开</span></button>
+    <button class="ctx-item" data-act="toggle_stroll" type="button"><span>遛弯 / 趴边</span><span id="mStroll" class="tag on">开</span></button>
+    <button class="ctx-item" data-act="toggle_pin" type="button"><span>始终置顶</span><span id="mPin" class="tag on">开</span></button>
+    <div class="ctx-sep"></div>
+    <div class="ctx-row">
+      <button data-beh="stroll" type="button">遛弯</button>
+      <button data-beh="peek_side" type="button">趴屏边</button>
+      <button data-beh="peek_window_top" type="button">趴窗顶</button>
+    </div>
+    <div class="ctx-row">
+      <button data-beh="peek_bottom" type="button">趴任务栏</button>
+      <button data-beh="home" type="button">回工位</button>
+    </div>
+    <div class="ctx-sep"></div>
+    <div class="ctx-row">
+      <button data-size="s" type="button">小</button>
+      <button data-size="m" type="button">中</button>
+      <button data-size="l" type="button">大</button>
+    </div>
+    <button class="ctx-item" data-act="open_settings" type="button"><span>偏好设置…</span></button>
+    <button class="ctx-item" data-act="hide" type="button"><span>收到托盘</span></button>
+    <button class="ctx-item" data-act="quit" type="button"><span>退出桌宠</span></button>
+  </div>
+
+  <div id="settingsModal" class="settings-modal" role="dialog" aria-label="偏好设置">
+    <div class="settings-title">桌宠偏好设置</div>
+    <div class="settings-field">
+      <label for="setFreq">随机活动频率</label>
+      <select id="setFreq">
+        <option value="quiet">很安静（8–15 分钟）</option>
+        <option value="relaxed">从容（4–8 分钟）</option>
+        <option value="normal">适中（2–4 分钟）</option>
+        <option value="lively">活泼（1–2 分钟）</option>
+      </select>
+    </div>
+    <div class="settings-field">
+      <label for="setSelf">对自己的称谓 (%Self%)</label>
+      <input id="setSelf" type="text" maxlength="16" placeholder="我" />
+    </div>
+    <div class="settings-field">
+      <label for="setUser">对你的称谓 (%User%)</label>
+      <input id="setUser" type="text" maxlength="16" placeholder="Ryuji" />
+    </div>
+    <div class="settings-btns">
+      <button id="btnSetCancel" type="button">取消</button>
+      <button id="btnSetSave" class="primary" type="button">保存</button>
+    </div>
+  </div>
+
+  <video id="vidA" class="hidden-media" muted playsinline preload="auto" crossorigin="anonymous"></video>
+  <video id="vidB" class="hidden-media" muted playsinline preload="auto" crossorigin="anonymous"></video>
+  <img id="imgFallback" class="hidden-media" crossorigin="anonymous" alt="" />
+
+<script type="module">
+const canvas = document.getElementById("glCanvas");
+const vidA = document.getElementById("vidA");
+const vidB = document.getElementById("vidB");
+const imgFallback = document.getElementById("imgFallback");
+const bubbleEl = document.getElementById("bubble");
+const bubbleTitle = document.getElementById("bubbleTitle");
+const bubbleBody = document.getElementById("bubbleBody");
+const bubbleSub = document.getElementById("bubbleSub");
+const bubbleOpts = document.getElementById("bubbleOpts");
+const bubbleClose = document.getElementById("bubbleClose");
+const ctxMenu = document.getElementById("ctxMenu");
+const settingsModal = document.getElementById("settingsModal");
+const setFreq = document.getElementById("setFreq");
+const setSelf = document.getElementById("setSelf");
+const setUser = document.getElementById("setUser");
+const btnSetSave = document.getElementById("btnSetSave");
+const btnSetCancel = document.getElementById("btnSetCancel");
+const mAudio = document.getElementById("mAudio");
+const mStroll = document.getElementById("mStroll");
+const mPin = document.getElementById("mPin");
+
+window.addEventListener("contextmenu", (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  openContextMenu(e.clientX, e.clientY);
+});
+
+window.addEventListener("mousedown", (e) => {
+  if (!e.target.closest("#ctxMenu")) closeContextMenu();
+});
+
+function openContextMenu(x, y) {
+  updateMenuLabels();
+  ctxMenu.classList.add("open");
+  const mw = ctxMenu.offsetWidth || 148;
+  const mh = ctxMenu.offsetHeight || 255;
+  const sL = Math.ceil((safeInsets.left || 0) * window.innerWidth) + 6;
+  const sR = Math.ceil((safeInsets.right || 0) * window.innerWidth) + 6;
+  const sT = Math.ceil((safeInsets.top || 0) * window.innerHeight) + 6;
+  const sB = Math.ceil((safeInsets.bottom || 0) * window.innerHeight) + 6;
+  const left = Math.max(sL, Math.min(window.innerWidth - sR - mw, x));
+  const top = Math.max(sT, Math.min(window.innerHeight - sB - mh, y));
+  ctxMenu.style.left = `${left}px`;
+  ctxMenu.style.top = `${top}px`;
+  pushHitMaskNow();
+}
+
+function closeContextMenu() {
+  if (ctxMenu.classList.contains("open")) {
+    ctxMenu.classList.remove("open");
+    pushHitMaskNow();
+  }
+}
+
+function setTag(el, on) {
+  el.textContent = on ? "开" : "关";
+  el.classList.toggle("on", Boolean(on));
+}
+
+function updateMenuLabels() {
+  setTag(mAudio, cfg.audioEnabled);
+  setTag(mStroll, cfg.strollEnabled);
+  setTag(mPin, cfg.pinned);
+}
+
+async function sendAction(action, value = "") {
+  const endpoint = cfg.petApiUrl ? `${cfg.petApiUrl}/action` : "/api/action";
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, value }),
+    });
+    if (res.ok) {
+      const updated = await res.json();
+      if (typeof updated.audioEnabled === "boolean") cfg.audioEnabled = updated.audioEnabled;
+      if (typeof updated.strollEnabled === "boolean") cfg.strollEnabled = updated.strollEnabled;
+      if (typeof updated.pinned === "boolean") cfg.pinned = updated.pinned;
+      updateMenuLabels();
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+function openSettingsModal() {
+  closeContextMenu();
+  setFreq.value = cfg.idleFrequency || "relaxed";
+  setSelf.value = cfg.selfName || "我";
+  setUser.value = cfg.userName || "Ryuji";
+  settingsModal.classList.add("open");
+  pushHitMaskNow();
+}
+
+function closeSettingsModal() {
+  if (settingsModal.classList.contains("open")) {
+    settingsModal.classList.remove("open");
+    pushHitMaskNow();
+  }
+}
+
+btnSetCancel.addEventListener("click", closeSettingsModal);
+btnSetSave.addEventListener("click", async () => {
+  const payload = {
+    action: "save_settings",
+    idleFrequency: setFreq.value || "relaxed",
+    selfName: setSelf.value.trim() || "我",
+    userName: setUser.value.trim() || "Ryuji",
+  };
+  const endpoint = cfg.petApiUrl ? `${cfg.petApiUrl}/action` : "/api/action";
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) {
+      const updated = await res.json();
+      if (updated.idleFrequency) cfg.idleFrequency = updated.idleFrequency;
+      if (updated.selfName) cfg.selfName = updated.selfName;
+      if (updated.userName) cfg.userName = updated.userName;
+    }
+  } catch {
+    // non-fatal
+  }
+  closeSettingsModal();
+});
+
+ctxMenu.querySelectorAll("[data-act]").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const act = btn.dataset.act;
+    audioUnlocked = true;
+    if (act === "open_settings") {
+      openSettingsModal();
+      return;
+    }
+    await sendAction(act);
+    // Keep menu open on toggle clicks so user immediately sees the flip; close on hide/quit.
+    if (act === "hide" || act === "quit") closeContextMenu();
+  });
+});
+ctxMenu.querySelectorAll("[data-size]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    void sendAction("size", btn.dataset.size);
+    closeContextMenu();
+  });
+});
+ctxMenu.querySelectorAll("[data-beh]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    audioUnlocked = true;
+    void sendAction("behavior", btn.dataset.beh);
+    closeContextMenu();
+  });
+});
+
+let safeInsets = { left: 0, right: 0, top: 0, bottom: 0 };
+
+// Dynamically anchor the speech bubble right next to Iris's head (per pose & scale)
+// while clamping strictly inside the visible monitor work area so text never clips off-screen!
+function positionBubble() {
+  const W = Math.max(120, window.innerWidth);
+  const H = Math.max(180, window.innerHeight);
+  const sL = Math.ceil((safeInsets.left || 0) * W) + 8;
+  const sR = Math.ceil((safeInsets.right || 0) * W) + 8;
+  const sT = Math.ceil((safeInsets.top || 0) * H) + 6;
+  const sB = Math.ceil((safeInsets.bottom || 0) * H) + 8;
+
+  const availW = Math.max(116, W - sL - sR);
+  bubbleEl.style.maxWidth = `${availW}px`;
+
+  // Measured pose head/body anchors (window fractions, accounting for canvas bottom 92% + adaptive scale).
+  let anchorXFrac = 0.50;
+  let headTopFrac = 0.164;
+  let bodyBotFrac = 0.459;
+  let preferBelow = false;
+
+  if (currentBehavior === "peek_window_top") {
+    preferBelow = true;
+    anchorXFrac = 0.50;
+    const sc = Math.max(0.35, Math.min(1.0, curScale));
+    bodyBotFrac = 0.08 + 0.92 * (0.352 + 0.062 * sc);
+  } else if (currentBehavior === "peek_bottom") {
+    anchorXFrac = 0.50;
+    headTopFrac = 0.627;
+  } else if (currentBehavior === "peek_right") {
+    anchorXFrac = 0.69;
+    headTopFrac = 0.261;
+  } else if (currentBehavior === "peek_left") {
+    anchorXFrac = 0.31;
+    headTopFrac = 0.261;
+  } else if (currentState === "working") {
+    anchorXFrac = 0.50;
+    headTopFrac = 0.179;
+  }
+
+  const bw = Math.min(availW, bubbleEl.offsetWidth || availW);
+  const bh = bubbleEl.offsetHeight || 42;
+  const anchorPxX = anchorXFrac * W;
+
+  const minLeft = sL;
+  const maxLeft = Math.max(minLeft, W - sR - bw);
+  const left = Math.max(minLeft, Math.min(maxLeft, Math.round(anchorPxX - bw / 2)));
+
+  let top = sT;
+  let arrowTop = false;
+  if (preferBelow) {
+    arrowTop = true;
+    top = Math.round(bodyBotFrac * H + 10);
+    if (top + bh > H - sB) top = Math.max(sT, H - sB - bh);
+  } else {
+    const idealTop = Math.round(headTopFrac * H - bh - 10);
+    if (idealTop >= sT) {
+      top = idealTop;
+      arrowTop = false;
+    } else if (sT + bh <= headTopFrac * H + 16) {
+      top = sT;
+      arrowTop = false;
+    } else {
+      // Near top of monitor with zero headroom above ears -> drop cleanly below chin/head with arrow pointing up.
+      arrowTop = true;
+      top = Math.min(H - sB - bh, Math.round(headTopFrac * H + 56));
+    }
+  }
+
+  bubbleEl.classList.toggle("arrow-top", arrowTop);
+  bubbleEl.style.left = `${left}px`;
+  bubbleEl.style.top = `${top}px`;
+  const arrowX = Math.max(18, Math.min(bw - 18, Math.round(anchorPxX - left)));
+  bubbleEl.style.setProperty("--arrow-x", `${arrowX}px`);
+}
+
+let bubbleTimer = null;
+function hideBubble() {
+  if (bubbleTimer) { clearTimeout(bubbleTimer); bubbleTimer = null; }
+  bubbleEl.classList.remove("show", "error", "done", "chat", "arrow-top");
+  bubbleOpts.innerHTML = "";
+  pushHitMaskNow();
+}
+bubbleClose.addEventListener("click", hideBubble);
+
+function showBubble(state, ev) {
+  if (bubbleTimer) { clearTimeout(bubbleTimer); bubbleTimer = null; }
+  bubbleEl.classList.remove("error", "done", "chat");
+  bubbleOpts.innerHTML = "";
+  bubbleSub.textContent = "";
+
+  if (state === "done") {
+    bubbleEl.classList.add("done");
+    bubbleTitle.textContent = "做好啦~";
+    bubbleBody.textContent = ev?.detail || "本轮任务已完成";
+    if (cfg.audioEnabled) bubbleSub.textContent = "…lob mich doch ein bisschen.";
+    bubbleEl.classList.add("show");
+    positionBubble();
+    bubbleTimer = setTimeout(hideBubble, 5600);
+    pushHitMaskNow();
+    return;
+  }
+  if (state === "error") {
+    bubbleEl.classList.add("error");
+    bubbleTitle.textContent = "这里报错咯";
+    bubbleBody.textContent = ev?.detail || "检测到工具或执行异常";
+    if (cfg.audioEnabled) bubbleSub.textContent = "…oh nein, wie peinlich.";
+    bubbleEl.classList.add("show");
+    positionBubble();
+    bubbleTimer = setTimeout(hideBubble, 9000);
+    pushHitMaskNow();
+    return;
+  }
+  if (state === "asking") {
+    bubbleTitle.textContent = "选哪个好呢？";
+    bubbleBody.textContent = ev?.question || ev?.detail || "等你拍板中…";
+    if (cfg.audioEnabled) bubbleSub.textContent = "…welches magst du?";
+    const opts = Array.isArray(ev?.options) ? ev.options : [];
+    opts.forEach((optText) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "opt-btn";
+      btn.textContent = optText;
+      btn.addEventListener("click", () => {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(optText).catch(() => {});
+        }
+        bubbleBody.textContent = `已复制「${optText}」，切回对话确认即可`;
+        bubbleOpts.innerHTML = "";
+        positionBubble();
+        bubbleTimer = setTimeout(hideBubble, 2600);
+        pushHitMaskNow();
+      });
+      bubbleOpts.appendChild(btn);
+    });
+    bubbleEl.classList.add("show");
+    positionBubble();
+    pushHitMaskNow();
+    return;
+  }
+  hideBubble();
+}
+
+// Studio WebGL2 Chroma-Key + Despill Renderer
+const gl = canvas.getContext("webgl2", {
+  alpha: true,
+  premultipliedAlpha: true,
+  antialias: true,
+  preserveDrawingBuffer: false,
+});
+
+const VS = `#version 300 es
+in vec2 a_pos;
+out vec2 v_uv;
+void main() {
+  v_uv = vec2((a_pos.x + 1.0) * 0.5, 1.0 - (a_pos.y + 1.0) * 0.5);
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}`;
+
+const FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_texA;
+uniform sampler2D u_texB;
+uniform float u_mix;
+uniform float u_flipA;
+uniform float u_flipB;
+uniform float u_keyEnabledA;
+uniform float u_keyEnabledB;
+uniform float u_scale;
+uniform float u_bounce;
+uniform float u_warp;
+uniform float u_time;
+out vec4 outColor;
+
+vec4 chromaKey(vec3 rgb, float keyEnabled) {
+  if (keyEnabled < 0.5) return vec4(rgb, 1.0);
+  float cb = -0.168736 * rgb.r - 0.331264 * rgb.g + 0.5 * rgb.b;
+  float cr =  0.5 * rgb.r      - 0.418688 * rgb.g - 0.081312 * rgb.b;
+  float dist = distance(vec2(cb, cr), vec2(-0.331264, -0.418688));
+  float maxRB = max(rgb.r, rgb.b);
+  float gDom = rgb.g - maxRB;
+
+  float aDist = smoothstep(0.24, 0.42, dist);
+  float aDom  = 1.0 - smoothstep(0.08, 0.28, gDom);
+  float alpha = clamp(max(aDist, aDom * 0.92), 0.0, 1.0);
+  if (gDom > 0.24 && dist < 0.28) alpha = 0.0;
+
+  vec3 clean = rgb;
+  if (clean.g > maxRB) {
+    float spill = clean.g - maxRB;
+    clean.g = maxRB + spill * 0.08;
+    clean.r = min(1.0, clean.r + spill * 0.06);
+    clean.b = min(1.0, clean.b + spill * 0.08);
+  }
+  return vec4(clean * alpha, alpha);
+}
+
+vec4 sampleKeyed(sampler2D tex, vec2 fuv, float keyEnabled) {
+  if (fuv.x < 0.0 || fuv.x > 1.0 || fuv.y < 0.0 || fuv.y > 1.0) return vec4(0.0);
+  return chromaKey(texture(tex, fuv).rgb, keyEnabled);
+}
+
+vec4 sampleSlot(sampler2D tex, vec2 uv, float keyEnabled, float flipFlag) {
+  vec2 fuv = vec2(flipFlag > 0.5 ? (1.0 - uv.x) : uv.x, uv.y);
+  if (fuv.x < 0.0 || fuv.x > 1.0 || fuv.y < 0.0 || fuv.y > 1.0) return vec4(0.0);
+  // When scaled down (e.g. tight window-top perch), apply 5-tap Rotated-Grid Supersampling
+  // on post-chromaKey premultiplied RGBA to eliminate minification jaggedness with zero green halo.
+  if (u_scale < 0.96) {
+    float radius = clamp((1.0 / max(0.35, u_scale) - 1.0) * 0.72, 0.35, 1.9);
+    vec2 tx = vec2(1.0 / 720.0, 1.0 / 1280.0) * radius;
+    vec4 c0 = sampleKeyed(tex, fuv, keyEnabled);
+    vec4 c1 = sampleKeyed(tex, fuv + vec2( 0.40 * tx.x,  0.90 * tx.y), keyEnabled);
+    vec4 c2 = sampleKeyed(tex, fuv + vec2(-0.90 * tx.x,  0.40 * tx.y), keyEnabled);
+    vec4 c3 = sampleKeyed(tex, fuv + vec2(-0.40 * tx.x, -0.90 * tx.y), keyEnabled);
+    vec4 c4 = sampleKeyed(tex, fuv + vec2( 0.90 * tx.x, -0.40 * tx.y), keyEnabled);
+    return c0 * 0.32 + (c1 + c2 + c3 + c4) * 0.17;
+  }
+  return chromaKey(texture(tex, fuv).rgb, keyEnabled);
+}
+
+vec4 sampleBlended(vec2 uv) {
+  vec4 cA = sampleSlot(u_texA, uv, u_keyEnabledA, u_flipA);
+  if (u_mix <= 0.001) return cA;
+  vec4 cB = sampleSlot(u_texB, uv, u_keyEnabledB, u_flipB);
+  return mix(cA, cB, clamp(u_mix, 0.0, 1.0));
+}
+
+void main() {
+  // Exact measured horizontal forearm/hand ledge in P_Green_Peek_Top.jpg is imgY = 0.352.
+  // Scaling around (0.5, 0.352) keeps hands flush with fgRC.Top at every scale (0.42..1.0).
+  float sc = clamp(u_scale, 0.35, 1.0);
+  vec2 pivot = vec2(0.5, 0.352);
+  vec2 baseUV = (sc < 0.999) ? (pivot + (v_uv - pivot) / sc) : v_uv;
+
+  // Subtle L2D spring squash-and-stretch impulse on click interaction.
+  if (abs(u_bounce) > 0.0005) {
+    vec2 bp = vec2(0.5, 0.55);
+    float sx = 1.0 + u_bounce * 0.045;
+    float sy = 1.0 - u_bounce * 0.045;
+    baseUV = bp + vec2((baseUV.x - bp.x) / sx, (baseUV.y - bp.y) / sy) + vec2(0.0, u_bounce * 0.014);
+  }
+
+  float w = clamp(u_warp, 0.0, 1.0);
+  if (w <= 0.001) {
+    outColor = sampleBlended(baseUV);
+    return;
+  }
+
+  // 1. Radially swirl & condense Iris into the center magic point.
+  vec2 center = vec2(0.5, 0.52);
+  vec2 d = baseUV - center;
+  float ang = w * w * 2.6 * (1.0 - clamp(length(d), 0.0, 1.0));
+  float cs = cos(ang), sn = sin(ang);
+  vec2 rotD = vec2(d.x * cs - d.y * sn, d.x * sn + d.y * cs);
+  float scale = mix(1.0, 7.5, w * w);
+  vec2 warpedUV = center + rotD * scale;
+
+  vec4 sprite = sampleBlended(warpedUV);
+  float spriteFade = 1.0 - smoothstep(0.18, 0.86, w);
+  vec3 tintCol = mix(sprite.rgb, vec3(0.88, 0.82, 1.0) * sprite.a, smoothstep(0.15, 0.78, w) * 0.85);
+  sprite = vec4(tintCol * spriteFade, sprite.a * spriteFade);
+
+  // 2. Luminous Gemini starlight orb + rotating 4-point cross flare + magic ring + orbiting sparkles.
+  vec2 p = vec2((v_uv.x - 0.5) * 0.5625, v_uv.y - 0.52);
+  float r = length(p);
+  float orbAppear = smoothstep(0.08, 0.72, w);
+  float pulse = 0.92 + 0.08 * sin(u_time * 14.0);
+
+  float core = exp(-r * r * 1150.0) * pulse;
+  float halo = exp(-r * r * 140.0) * 0.82;
+
+  float fa = u_time * 2.4 + w * 1.5;
+  float fcs = cos(fa), fsn = sin(fa);
+  vec2 rp = vec2(p.x * fcs - p.y * fsn, p.x * fsn + p.y * fcs);
+  float flare = (exp(-abs(rp.x) * 110.0) * exp(-abs(rp.y) * 14.0)
+               + exp(-abs(rp.y) * 110.0) * exp(-abs(rp.x) * 14.0)) * 0.85 * pulse;
+
+  // Expanding/contracting magic ring during gather & bloom.
+  float ringEnv = sin(w * 3.1415926);
+  float ringR = mix(0.22, 0.035, w);
+  float ring = exp(-pow((r - ringR) * 52.0, 2.0)) * ringEnv * 0.72;
+
+  // 4 orbiting micro-star sparkles.
+  float sparks = 0.0;
+  float spR = mix(0.16, 0.055, w);
+  for (int i = 0; i < 4; i++) {
+    float a = u_time * 4.2 + float(i) * 1.570796;
+    vec2 sp = vec2(cos(a), sin(a)) * spR;
+    sparks += exp(-dot(p - sp, p - sp) * 2600.0) * (0.55 + 0.45 * sin(u_time * 12.0 + float(i) * 2.1));
+  }
+
+  vec3 orbRGB = vec3(1.0, 0.98, 1.0) * (core + sparks * 0.9)
+              + vec3(0.66, 0.58, 1.0) * halo
+              + vec3(0.80, 0.88, 1.0) * flare
+              + vec3(0.74, 0.62, 1.0) * ring;
+  orbRGB *= orbAppear;
+  float orbA = clamp((core + halo * 0.88 + flare * 0.75 + ring * 0.8 + sparks * 0.85) * orbAppear, 0.0, 1.0);
+
+  vec3 finalRGB = clamp(sprite.rgb + orbRGB, 0.0, 1.0);
+  float finalA = clamp(sprite.a + orbA * (1.0 - sprite.a), 0.0, 1.0);
+  outColor = vec4(finalRGB, finalA);
+}`;
+
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+
+const prog = gl.createProgram();
+gl.attachShader(prog, compile(gl.VERTEX_SHADER, VS));
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+
+const quad = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+const locPos = gl.getAttribLocation(prog, "a_pos");
+gl.enableVertexAttribArray(locPos);
+gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 0, 0);
+
+function makeTex(unit) {
+  const t = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0 + unit);
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 255, 0, 255]));
+  return t;
+}
+
+const texA = makeTex(0);
+const texB = makeTex(1);
+gl.uniform1i(gl.getUniformLocation(prog, "u_texA"), 0);
+gl.uniform1i(gl.getUniformLocation(prog, "u_texB"), 1);
+const uMix = gl.getUniformLocation(prog, "u_mix");
+const uFlipA = gl.getUniformLocation(prog, "u_flipA");
+const uFlipB = gl.getUniformLocation(prog, "u_flipB");
+const uKeyA = gl.getUniformLocation(prog, "u_keyEnabledA");
+const uKeyB = gl.getUniformLocation(prog, "u_keyEnabledB");
+const uScale = gl.getUniformLocation(prog, "u_scale");
+const uBounce = gl.getUniformLocation(prog, "u_bounce");
+const uWarp = gl.getUniformLocation(prog, "u_warp");
+const uTime = gl.getUniformLocation(prog, "u_time");
+
+const MASK_W = 48, MASK_H = 86;
+const maskTex = gl.createTexture();
+gl.activeTexture(gl.TEXTURE2);
+gl.bindTexture(gl.TEXTURE_2D, maskTex);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, MASK_W, MASK_H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+const maskFBO = gl.createFramebuffer();
+gl.bindFramebuffer(gl.FRAMEBUFFER, maskFBO);
+gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, maskTex, 0);
+gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+const maskPixels = new Uint8Array(MASK_W * MASK_H * 4);
+const maskAlpha = new Uint8Array(MASK_W * MASK_H);
+
+let cfg = { petApiUrl: "", videos: {}, anchors: {}, audio: {}, audioEnabled: true, strollEnabled: true, pinned: true };
+let activeSource = null;
+let nextSource = null;
+let keyActive = 1.0;
+let keyNext = 1.0;
+let flipActive = 0.0;
+let flipNext = 0.0;
+let mixStart = 0;
+let mixDuration = 220;
+let isMixing = false;
+let flipX = false;
+let curScale = 1.0;
+let targetScale = 1.0;
+let bounceStart = 0;
+let bounceActive = false;
+const clipBlobCache = new Map();
+let walkLoopBlending = false;
+
+async function prefetchCoreVideos() {
+  const priority = [
+    "green_idle_loop",
+    "green_walk_side",
+    "green_walk_to_idle",
+    "green_working_baroque_loop",
+    "green_peek_window_top",
+    "green_peek_bottom",
+    "green_peek_curious",
+    "green_peek_impatient",
+    "green_peek_bored",
+    "green_working_to_done_idle",
+    "green_touch_ears",
+    "green_touch_headpat",
+    "green_touch_chest",
+    "green_touch_hands",
+    "green_touch_tail",
+    "green_touch_legs",
+  ];
+  for (const key of priority) {
+    const url = cfg.videos[key];
+    if (!url || clipBlobCache.has(key)) continue;
+    try {
+      const res = await fetch(url);
+      if (res.ok) {
+        const blob = await res.blob();
+        clipBlobCache.set(key, URL.createObjectURL(blob));
+      }
+    } catch {
+      // fallback to direct URL
+    }
+  }
+}
+
+function resolveClipURL(clipKey) {
+  return clipBlobCache.get(clipKey) || cfg.videos[clipKey] || "";
+}
+
+function triggerTouchBounce() {
+  bounceStart = performance.now();
+  bounceActive = true;
+  forceRedraw = true;
+}
+let activeSlot = "A";
+let currentClipKey = "";
+let currentPose = "idle";
+let currentState = "idle";
+let currentBehavior = "home";
+let currentMood = "curious";
+let lastStateSeq = 0;
+let audioUnlocked = false;
+let lastCuedState = null;
+let lastIdleSighAt = 0;
+let activeAudio = null;
+let whisperTimer = null;
+
+let lastUploadedSrcA = null;
+let lastUploadedTimeA = -1;
+let lastUploadedSrcB = null;
+let lastUploadedTimeB = -1;
+let lastDrawnFlipX = false;
+let forceRedraw = true;
+
+// Starlight magic orb teleport animation state (0 = normal Iris, 1 = condensed starlight orb).
+let warpVal = 0.0;
+let warpFrom = 0.0;
+let warpTo = 0.0;
+let warpStart = 0;
+let warpDur = 210;
+let warpAnimating = false;
+
+function startWarpAnim(target, ms) {
+  warpFrom = warpVal;
+  warpTo = target;
+  warpStart = performance.now();
+  warpDur = Math.max(60, ms || 210);
+  warpAnimating = true;
+  forceRedraw = true;
+}
+
+function resizeCanvas() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(1, Math.round(rect.width * dpr));
+  const h = Math.max(1, Math.round(rect.height * dpr));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+    forceRedraw = true;
+  }
+}
+window.addEventListener("resize", resizeCanvas);
+resizeCanvas();
+
+let texDimA = { w: 0, h: 0 };
+let texDimB = { w: 0, h: 0 };
+
+function uploadTexIfDirty(tex, unit, src, slot) {
+  if (!src) return false;
+  let sw = 0, sh = 0;
+  if (src instanceof HTMLVideoElement) {
+    if (src.readyState < 2) return false;
+    sw = src.videoWidth;
+    sh = src.videoHeight;
+    const t = src.currentTime;
+    if (slot === "A") {
+      if (src === lastUploadedSrcA && t === lastUploadedTimeA) return false;
+      lastUploadedSrcA = src;
+      lastUploadedTimeA = t;
+    } else {
+      if (src === lastUploadedSrcB && t === lastUploadedTimeB) return false;
+      lastUploadedSrcB = src;
+      lastUploadedTimeB = t;
+    }
+  } else if (src instanceof HTMLImageElement) {
+    if (!src.complete || src.naturalWidth === 0) return false;
+    sw = src.naturalWidth;
+    sh = src.naturalHeight;
+    if (slot === "A" && src === lastUploadedSrcA) return false;
+    if (slot === "B" && src === lastUploadedSrcB) return false;
+    if (slot === "A") { lastUploadedSrcA = src; lastUploadedTimeA = -1; }
+    else { lastUploadedSrcB = src; lastUploadedTimeB = -1; }
+  }
+  gl.activeTexture(gl.TEXTURE0 + unit);
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  const dim = slot === "A" ? texDimA : texDimB;
+  if (sw > 0 && sh > 0 && dim.w === sw && dim.h === sh) {
+    // In-place VRAM update (zero texture reallocation stalls in ANGLE/D3D11).
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, src);
+  } else {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    dim.w = sw;
+    dim.h = sh;
+  }
+  return true;
+}
+
+function paintDomRectOpaque(domEl) {
+  const r = domEl.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return;
+  const x0 = Math.max(0, Math.floor((r.left / window.innerWidth) * MASK_W));
+  const x1 = Math.min(MASK_W - 1, Math.ceil((r.right / window.innerWidth) * MASK_W));
+  const y0 = Math.max(0, Math.floor((r.top / window.innerHeight) * MASK_H));
+  const y1 = Math.min(MASK_H - 1, Math.ceil((r.bottom / window.innerHeight) * MASK_H));
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) maskAlpha[y * MASK_W + x] = 255;
+  }
+}
+
+let lastMaskPush = 0;
+function pushHitMaskNow() {
+  lastMaskPush = 0;
+  pushHitMask(performance.now());
+}
+
+function pushHitMask(now) {
+  if (now - lastMaskPush < 1100) return;
+  lastMaskPush = now;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, maskFBO);
+  gl.viewport(0, 0, MASK_W, MASK_H);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.readPixels(0, 0, MASK_W, MASK_H, gl.RGBA, gl.UNSIGNED_BYTE, maskPixels);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+  maskAlpha.fill(0);
+  const cRect = canvas.getBoundingClientRect();
+  const topFrac = cRect.top / Math.max(1, window.innerHeight);
+  const hFrac = cRect.height / Math.max(1, window.innerHeight);
+  for (let y = 0; y < MASK_H; y++) {
+    const canvasFracY = (y / MASK_H - topFrac) / Math.max(0.01, hFrac);
+    if (canvasFracY < 0 || canvasFracY >= 1) continue;
+    const srcY = MASK_H - 1 - Math.min(MASK_H - 1, Math.floor(canvasFracY * MASK_H));
+    for (let x = 0; x < MASK_W; x++) {
+      maskAlpha[y * MASK_W + x] = maskPixels[(srcY * MASK_W + x) * 4 + 3];
+    }
+  }
+  if (bubbleEl.classList.contains("show")) paintDomRectOpaque(bubbleEl);
+  if (ctxMenu.classList.contains("open")) paintDomRectOpaque(ctxMenu);
+  if (settingsModal.classList.contains("open")) paintDomRectOpaque(settingsModal);
+
+  let bin = "";
+  for (let i = 0; i < maskAlpha.length; i++) bin += String.fromCharCode(maskAlpha[i]);
+  const endpoint = cfg.petApiUrl ? `${cfg.petApiUrl}/hitmask` : "/api/hitmask";
+  fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mask: btoa(bin) }),
+  }).catch(() => {});
+}
+
+function renderLoop(now) {
+  resizeCanvas();
+  let dirty = forceRedraw;
+  if (Math.abs(curScale - targetScale) > 0.002) {
+    curScale += (targetScale - curScale) * 0.24;
+    if (Math.abs(curScale - targetScale) <= 0.002) curScale = targetScale;
+    dirty = true;
+  }
+  if (uploadTexIfDirty(texA, 0, activeSource, "A")) dirty = true;
+  if (isMixing && nextSource && uploadTexIfDirty(texB, 1, nextSource, "B")) dirty = true;
+
+  let justSettled = false;
+  if (warpAnimating) {
+    dirty = true;
+    const t = Math.min(1.0, (now - warpStart) / warpDur);
+    // Smooth ease-in-out sine curve for magical gather / bloom feel.
+    const ease = -(Math.cos(Math.PI * t) - 1) / 2;
+    warpVal = warpFrom + (warpTo - warpFrom) * ease;
+    if (t >= 1.0) {
+      warpVal = warpTo;
+      warpAnimating = false;
+      if (warpVal <= 0.001) justSettled = true;
+    }
+  } else if (warpVal > 0.001) {
+    // Keep shimmering & rotating 4-point star flare smoothly during orb flight.
+    dirty = true;
+  }
+
+  let bounceVal = 0.0;
+  if (bounceActive) {
+    dirty = true;
+    const bt = (now - bounceStart) / 280.0;
+    if (bt >= 1.0) {
+      bounceActive = false;
+      bounceVal = 0.0;
+    } else {
+      bounceVal = Math.sin(bt * Math.PI * 2.2) * Math.exp(-bt * 4.2);
+    }
+  }
+
+  let m = 0.0;
+  if (isMixing) {
+    dirty = true;
+    m = Math.min(1.0, (now - mixStart) / mixDuration);
+    if (m >= 1.0) {
+      if (activeSource instanceof HTMLVideoElement && activeSource !== nextSource) activeSource.pause();
+      activeSource = nextSource;
+      keyActive = keyNext;
+      flipActive = flipNext;
+      nextSource = null;
+      isMixing = false;
+      m = 0.0;
+      lastUploadedSrcA = null;
+      lastUploadedTimeA = -1;
+      uploadTexIfDirty(texA, 0, activeSource, "A");
+      justSettled = true;
+    }
+  }
+
+  if (dirty) {
+    forceRedraw = false;
+    gl.useProgram(prog);
+    gl.uniform1f(uMix, m);
+    gl.uniform1f(uFlipA, flipActive);
+    gl.uniform1f(uFlipB, flipNext);
+    gl.uniform1f(uKeyA, keyActive);
+    gl.uniform1f(uKeyB, keyNext);
+    gl.uniform1f(uScale, curScale);
+    gl.uniform1f(uBounce, bounceVal);
+    gl.uniform1f(uWarp, warpVal);
+    gl.uniform1f(uTime, now * 0.001);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  // Skip synchronous gl.readPixels during starlight warp or active walking to guarantee silky 60/120fps motion.
+  if (warpVal <= 0.01 && currentBehavior !== "stroll") {
+    if (justSettled) {
+      pushHitMaskNow();
+    } else {
+      pushHitMask(now);
+    }
+  }
+  requestAnimationFrame(renderLoop);
+}
+
+function playVideoClip(clipKey, loop = true, speed = 1.0, onEnd = null, clipFlip = false) {
+  const url = resolveClipURL(clipKey);
+  if (!url) return false;
+  const desiredFlip = clipFlip ? 1.0 : 0.0;
+  if (clipKey === currentClipKey && loop) {
+    if (!isMixing && flipActive !== desiredFlip) {
+      flipActive = desiredFlip;
+      forceRedraw = true;
+    }
+    return true;
+  }
+  currentClipKey = clipKey;
+  walkLoopBlending = false;
+
+  const incoming = activeSlot === "A" ? vidB : vidA;
+  activeSlot = activeSlot === "A" ? "B" : "A";
+  incoming.onended = null;
+  incoming.oncanplay = null;
+  incoming.dataset.clipKey = clipKey;
+  incoming.src = url;
+  incoming.loop = loop;
+  incoming.muted = true;
+  incoming.playbackRate = speed;
+
+  const isGreen = clipKey.startsWith("green_");
+  incoming.oncanplay = () => {
+    incoming.oncanplay = null;
+    incoming.playbackRate = speed;
+    incoming.play().then(() => {
+      if (!activeSource) {
+        activeSource = incoming;
+        keyActive = isGreen ? 1.0 : 0.0;
+        flipActive = desiredFlip;
+        lastUploadedSrcA = null;
+        forceRedraw = true;
+      } else {
+        nextSource = incoming;
+        keyNext = isGreen ? 1.0 : 0.0;
+        flipNext = desiredFlip;
+        lastUploadedSrcB = null;
+        mixStart = performance.now();
+        isMixing = true;
+        forceRedraw = true;
+      }
+    }).catch(() => {});
+  };
+  if (!loop && onEnd) {
+    incoming.onended = () => {
+      incoming.onended = null;
+      currentClipKey = "";
+      onEnd();
+    };
+  }
+  incoming.load();
+  return true;
+}
+
+function showGreenAnchor(anchorKey) {
+  const url = cfg.anchors[anchorKey];
+  if (!url) return false;
+  imgFallback.onload = () => {
+    activeSource = imgFallback;
+    keyActive = anchorKey.startsWith("P_Green_") ? 1.0 : 0.0;
+    isMixing = false;
+  };
+  imgFallback.src = url;
+  return true;
+}
+
+function applyAnimGraph() {
+  if (currentState === "idle" && currentBehavior !== "home") {
+    currentPose = "other";
+    if (currentBehavior === "stroll") {
+      mixDuration = 260;
+      if (playVideoClip("green_walk_side", true, 1.45, null, flipX)) return;
+    }
+    if (currentBehavior === "stroll_stop") {
+      mixDuration = 220;
+      if (playVideoClip("green_walk_to_idle", false, 1.65, () => {
+        currentBehavior = "home";
+        currentPose = "idle";
+        flipX = false;
+        if (currentState === "idle") playVideoClip("green_idle_loop", true, 1.0, null, false);
+        else applyAnimGraph();
+      }, false)) return;
+      currentBehavior = "home";
+    }
+    if (currentBehavior === "peek_right" || currentBehavior === "peek_left") {
+      mixDuration = 180;
+      const peekKey = `green_peek_${currentMood || "curious"}`;
+      const isLeft = currentBehavior === "peek_left";
+      if (playVideoClip(peekKey, true, 1.0, null, isLeft) || playVideoClip("green_peek_curious", true, 1.0, null, isLeft)) return;
+    }
+    if (currentBehavior === "peek_bottom" && playVideoClip("green_peek_bottom", true, 1.0, null, false)) return;
+    if (currentBehavior === "peek_window_top" && playVideoClip("green_peek_window_top", true, 1.0, null, false)) return;
+  }
+
+  flipX = false;
+  mixDuration = 260;
+
+  if (currentState === "working") {
+    if (currentPose === "idle" && playVideoClip("green_idle_to_working", false, 1.45, () => {
+      currentPose = "working";
+      if (currentState === "working") playVideoClip("green_working_baroque_loop", true, 1.0);
+      else applyAnimGraph();
+    })) {
+      currentPose = "working";
+      return;
+    }
+    currentPose = "working";
+    if (playVideoClip("green_working_baroque_loop", true, 1.0)) return;
+    if (playVideoClip("green_working_loop", true, 1.0)) return;
+  }
+
+  if (currentState === "done") {
+    if (playVideoClip("green_working_to_done_idle", false, 1.25, () => {
+      currentPose = "idle";
+      currentState = "idle";
+      playVideoClip("green_idle_loop", true, 1.0);
+    })) {
+      currentPose = "idle";
+      return;
+    }
+    currentPose = "idle";
+    currentState = "idle";
+  }
+
+  if (currentState === "asking") {
+    if (currentPose === "idle" && playVideoClip("green_idle_to_asking", false, 1.45, () => {
+      currentPose = "asking";
+      if (currentState === "asking") playVideoClip("green_asking_loop", true, 1.0);
+      else applyAnimGraph();
+    })) {
+      currentPose = "asking";
+      return;
+    }
+    currentPose = "asking";
+    if (playVideoClip("green_asking_loop", true, 1.0)) return;
+  }
+
+  if (currentState === "error") {
+    if (currentPose === "idle" && playVideoClip("green_idle_to_error", false, 1.45, () => {
+      currentPose = "error";
+      if (currentState === "error") playVideoClip("green_error_loop", true, 1.0);
+      else applyAnimGraph();
+    })) {
+      currentPose = "error";
+      return;
+    }
+    currentPose = "error";
+    if (playVideoClip("green_error_loop", true, 1.0)) return;
+  }
+
+  if (currentState === "idle") {
+    if (currentClipKey === "green_working_to_done_idle" || currentClipKey === "green_walk_to_idle") return;
+    if (currentPose === "asking" && playVideoClip("green_asking_to_idle", false, 1.45, () => {
+      currentPose = "idle";
+      if (currentState === "idle" && currentBehavior === "home") playVideoClip("green_idle_loop", true, 1.0);
+      else applyAnimGraph();
+    })) {
+      currentPose = "idle";
+      return;
+    }
+    if (currentPose === "error" && playVideoClip("green_error_to_idle", false, 1.45, () => {
+      currentPose = "idle";
+      if (currentState === "idle" && currentBehavior === "home") playVideoClip("green_idle_loop", true, 1.0);
+      else applyAnimGraph();
+    })) {
+      currentPose = "idle";
+      return;
+    }
+    if (currentPose === "working" && playVideoClip("green_working_to_done_idle", false, 1.45, () => {
+      currentPose = "idle";
+      if (currentState === "idle" && currentBehavior === "home") playVideoClip("green_idle_loop", true, 1.0);
+      else applyAnimGraph();
+    })) {
+      currentPose = "idle";
+      return;
+    }
+    currentPose = "idle";
+    if (playVideoClip("green_idle_loop", true, 1.0)) return;
+  }
+
+  showGreenAnchor("P_Green_Idle");
+}
+
+function stopAudio() {
+  if (whisperTimer) { clearTimeout(whisperTimer); whisperTimer = null; }
+  if (activeAudio) { activeAudio.pause(); activeAudio = null; }
+}
+
+function playCue(key, gain = 1.0) {
+  return new Promise((resolve) => {
+    if (!cfg.audioEnabled || !cfg.audio[key]) return resolve();
+    const a = new Audio(cfg.audio[key]);
+    a.volume = Math.max(0, Math.min(1, 0.85 * gain));
+    activeAudio = a;
+    a.onended = a.onerror = () => { if (activeAudio === a) activeAudio = null; resolve(); };
+    a.play().catch(() => resolve());
+  });
+}
+
+async function handleAudio(state) {
+  if (!cfg.audioEnabled) return;
+  if (state === "working") { stopAudio(); return; }
+  if (state === "idle") {
+    const now = Date.now();
+    if (now - lastIdleSighAt > 10 * 60 * 1000) {
+      lastIdleSighAt = now;
+      void playCue("de_idle_sigh", 0.5);
+    }
+    return;
+  }
+  if ((state === "asking" || state === "error") && lastCuedState === state) return;
+  lastCuedState = state;
+  stopAudio();
+  await playCue(`zh_v2_${state}`, 0.95);
+  if (cfg.audio[`de_${state}`]) {
+    whisperTimer = setTimeout(() => { whisperTimer = null; void playCue(`de_${state}`, 0.58); }, 220);
+  }
+}
+
+// True L2D touch-zone dialogue & paired reaction animation clips (poised scholar + cool Asuna/Alya tsundere).
+const ZONE_REACTION_CLIP = {
+  ears_flower: "green_touch_ears",
+  headpat:     "green_touch_headpat",
+  chest:       "green_touch_chest",
+  hands:       "green_touch_hands",
+  tail:        "green_touch_tail",
+  legs:        "green_touch_legs",
+};
+
+function formatDialogue(tpl) {
+  if (!tpl) return "";
+  const selfLabel = (cfg.selfName && cfg.selfName.trim()) ? cfg.selfName.trim() : "我";
+  const userLabel = (cfg.userName && cfg.userName.trim()) ? cfg.userName.trim() : "Ryuji";
+  return tpl.replaceAll("%Self%", selfLabel).replaceAll("%User%", userLabel);
+}
+
+const TOUCH_LINES = {
+  ears_flower: [
+    ["耳朵和发饰别突然碰，很让%Self%分心。", "…nicht einfach an die Ohren fassen."],
+    ["这朵白鸢尾花弄歪了可不好看，%User%把手收回去。", "…pass auf die Iris auf."],
+    ["……行了，就这一次，%User%别得寸进尺。", "…nur dieses eine Mal."],
+  ],
+  headpat: [
+    ["……别把%Self%当小孩子摸头啊，%User%。", "…ich bin kein Kind."],
+    ["手法倒是挺轻的……咳，头发别给%Self%揉乱了。", "…eigentlich gar nicht so schlecht."],
+    ["方案还没定稿就来摸头，想敷衍%Self%吗，%User%？", "…du Schlawiner."],
+  ],
+  chest: [
+    ["……%User%，你的光标放哪儿呢？给我移开。", "…was fällt dir ein?!"],
+    ["再点一下，今晚的代码评审%Self%可不会手软。", "…unverschämt."],
+    ["收敛一点，%User%！别把场面搞得这么难看。", "…reiß dich zusammen!"],
+  ],
+  hands: [
+    ["有需要讨论的设计%User%直接开口就行，不用拉袖子。", "…brauchst du meine Hilfe?"],
+    ["写久了记得活动一下手腕，%Self%可不想看你累垮。", "…mach kurz eine Pause."],
+  ],
+  tail: [
+    ["尾巴是禁区，%User%把手拿开。", "…Finger weg vom Schwanz."],
+    ["再碰%Self%的尾巴，接下来半小时你自己查日志。", "…hmph, gemein."],
+  ],
+  legs: [
+    ["视线抬高一点，%User%，代码在屏幕上不在%Self%腿环上。", "…guck auf den Bildschirm."],
+    ["别往奇怪的地方点，你的测试都跑绿了吗，%User%？", "…konzentrier dich."],
+  ],
+  peek_top: [
+    ["趴在窗顶视野刚好，能盯着%User%有没有偷偷留坑。", "…ich sehe alles."],
+    ["别戳%Self%啦，差点从窗沿滑下去。", "…vorsichtig."],
+    ["有活要交给%Self%直接说就好，%User%。", "…sag einfach Bescheid."],
+  ],
+  peek_side: [
+    ["%Self%不是在偷看，只是例行巡检进度。", "…nur eine Routinekontrolle."],
+    ["再戳%Self%就缩回屏幕外面不管你了哦，%User%。", "…ich verstecke mich gleich."],
+    ["%User%，你这一段还要写多久？%Self%都快等困了。", "…wie lange dauert das noch?"],
+  ],
+  peek_bottom: [
+    ["搁在任务栏上待命挺省力的，%User%继续忙。", "…ganz gemütlich hier."],
+    ["%Self%是在待命，不是在摸鱼。", "…ich bin im Bereitschaftsmodus."],
+  ],
+  overpoked: [
+    ["%User%……别老是戳%Self%玩啦！正经点，脸都被你弄烫了……%Self%先躲到边上冷静一下！", "…hör endlich auf, mir ist schon ganz heiß…"],
+  ],
+};
+
+const touchIdx = {};
+let inTouchReaction = false;
+let pokeTimestamps = []; // sliding 60-second window for 15-click shy flee
+let reactionExitTimer = null;
+
+function clearReactionExitTimer() {
+  if (reactionExitTimer) {
+    clearTimeout(reactionExitTimer);
+    reactionExitTimer = null;
+  }
+}
+
+function showChatBubble(bodyTpl, subText, durationMs = 4600) {
+  const showGermanEasterEgg = Math.random() < 0.10;
+  if (bubbleTimer) { clearTimeout(bubbleTimer); bubbleTimer = null; }
+  bubbleEl.classList.remove("error", "done");
+  bubbleEl.classList.add("chat");
+  bubbleOpts.innerHTML = "";
+  bubbleTitle.textContent = "";
+  bubbleBody.textContent = formatDialogue(bodyTpl);
+  bubbleSub.textContent = showGermanEasterEgg ? (subText || "") : "";
+  bubbleEl.classList.add("show");
+  positionBubble();
+  bubbleTimer = setTimeout(hideBubble, durationMs);
+  pushHitMaskNow();
+}
+
+function triggerHuffFleeToEdge(followUpTpl, followUpGerman) {
+  inTouchReaction = false;
+  void sendAction("behavior", "peek_side_impatient");
+  setTimeout(() => {
+    if (currentState === "idle" && (currentBehavior === "peek_left" || currentBehavior === "peek_right")) {
+      showChatBubble(followUpTpl, followUpGerman, 3600);
+    }
+  }, 680);
+}
+
+function pickTouchLine(zone) {
+  const bank = TOUCH_LINES[zone] || TOUCH_LINES.headpat;
+  const idx = (touchIdx[zone] || 0) % bank.length;
+  touchIdx[zone] = idx + 1;
+  return bank[idx];
+}
+
+// Exact pixel-measured 2D hitboxes derived from P_Green_Idle.jpg UV grid.
+function detectTouchZone(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  let u = (clientX - rect.left) / Math.max(1, rect.width);
+  let v = (clientY - rect.top) / Math.max(1, rect.height);
+  const sc = Math.max(0.35, Math.min(1.0, curScale));
+  if (sc < 0.999) {
+    u = 0.5 + (u - 0.5) / sc;
+    v = 0.352 + (v - 0.352) / sc;
+  }
+  if (flipActive > 0.5) u = 1.0 - u;
+
+  if (currentBehavior === "peek_window_top") return "peek_top";
+  if (currentBehavior === "peek_bottom") return "peek_bottom";
+  if (currentBehavior === "peek_right" || currentBehavior === "peek_left") return "peek_side";
+
+  // 1. Cat ears & white iris flower (strictly left ear u=0.30..0.405 or right ear+flower u=0.515..0.67).
+  if (v >= 0.07 && v <= 0.195 && u >= 0.30 && u <= 0.405) return "ears_flower";
+  if (v >= 0.07 && v <= 0.205 && u >= 0.515 && u <= 0.67) return "ears_flower";
+
+  // 2. Head crown hair & face (cleanly separated from ears!).
+  if (v >= 0.08 && v <= 0.285 && u >= 0.32 && u <= 0.65) return "headpat";
+
+  // 3. Chest bodice (u=0.37..0.60, v=0.285..0.44).
+  if (v > 0.285 && v <= 0.44 && u >= 0.37 && u <= 0.60) return "chest";
+
+  // 4. Fluffy tail (exact measured lower-right curl u=0.56..0.86, v=0.61..0.79 — checked BEFORE legs!).
+  if (v >= 0.61 && v <= 0.79 && u >= 0.56 && u <= 0.86) return "tail";
+
+  // 5. Sleeves / hands / long side hair (left & right outer bands).
+  if (v > 0.285 && v <= 0.60 && (u < 0.37 || u > 0.60)) return "hands";
+
+  // 6. Waist / skirt / right-thigh garter strap & boots.
+  return "legs";
+}
+
+function handleTouchPoke(clientX, clientY) {
+  triggerTouchBounce();
+  // Do not overwrite critical Asking or Error alert bubbles.
+  if (currentState === "asking" || currentState === "error") return;
+
+  clearReactionExitTimer();
+  const zone = detectTouchZone(clientX, clientY);
+  const now = Date.now();
+
+  // Track sliding 60s click history for all non-chest interactions.
+  if (zone !== "chest") {
+    void sendAction("touch_interact");
+    pokeTimestamps.push(now);
+    pokeTimestamps = pokeTimestamps.filter((ts) => now - ts <= 60000);
+    if (pokeTimestamps.length >= 15) {
+      pokeTimestamps = [];
+      const [overBody, overSub] = TOUCH_LINES.overpoked[0];
+      showChatBubble(overBody, overSub, 4800);
+      if (currentState === "idle" && currentBehavior === "home" && cfg.videos.green_touch_ears) {
+        inTouchReaction = true;
+        mixDuration = 180;
+        playVideoClip("green_touch_ears", false, 1.0, null, false);
+        // After 2.6s bashful flush beat, flee directly as a starlight orb to screen edge!
+        reactionExitTimer = setTimeout(() => {
+          reactionExitTimer = null;
+          if (currentState === "idle" && currentBehavior === "home") {
+            triggerHuffFleeToEdge("哼……%User%再乱戳%Self%，今天就只在这里盯着你干活了。", "…lass mich kurz in Ruhe.");
+          }
+        }, 2600);
+      } else {
+        triggerHuffFleeToEdge("哼……%User%别老是逗%Self%玩啦。", "…lass mich kurz in Ruhe.");
+      }
+      return;
+    }
+  }
+
+  const [body, sub] = pickTouchLine(zone);
+
+  if (currentState === "idle" && currentBehavior === "home") {
+    const clipKey = ZONE_REACTION_CLIP[zone];
+    if (clipKey && cfg.videos[clipKey]) {
+      inTouchReaction = true;
+      mixDuration = 180;
+      if (zone === "chest") {
+        // Play sideways protective blush-glare up to climax (~4.35s), then IMMEDIATELY zip to edge (never return to Idle first!).
+        playVideoClip(clipKey, false, 1.0, null, false);
+        reactionExitTimer = setTimeout(() => {
+          reactionExitTimer = null;
+          if (currentState === "idle" && currentBehavior === "home") {
+            triggerHuffFleeToEdge("哼，离%User%远点。反省好了再叫%Self%。", "…Idiot.");
+          }
+        }, 4350);
+      } else {
+        playVideoClip(clipKey, false, 1.0, () => {
+          inTouchReaction = false;
+          if (currentState === "idle" && currentBehavior === "home") {
+            mixDuration = 200;
+            playVideoClip("green_idle_loop", true, 1.0, null, false);
+          } else {
+            applyAnimGraph();
+          }
+        }, false);
+      }
+    }
+  } else if (currentState === "idle" && (currentBehavior === "peek_right" || currentBehavior === "peek_left")) {
+    const order = ["curious", "impatient", "bored"];
+    const nextIdx = (order.indexOf(currentMood) + 1) % order.length;
+    currentMood = order[nextIdx];
+    const isLeft = currentBehavior === "peek_left";
+    mixDuration = 180;
+    playVideoClip(`green_peek_${currentMood}`, true, 1.0, null, isLeft);
+  }
+
+  showChatBubble(body, sub, 4600);
+}
+
+// Separate clean clicks (L2D touch interaction) from drags (>= 5px movement).
+let ptrDown = false;
+let ptrDragSent = false;
+let ptrDownX = 0;
+let ptrDownY = 0;
+let ptrDownAt = 0;
+
+canvas.addEventListener("mousedown", (e) => {
+  if (e.button !== 0) return;
+  closeContextMenu();
+  if (settingsModal.classList.contains("open")) return;
+  clearReactionExitTimer();
+  audioUnlocked = true;
+  ptrDown = true;
+  ptrDragSent = false;
+  ptrDownX = e.clientX;
+  ptrDownY = e.clientY;
+  ptrDownAt = performance.now();
+});
+
+window.addEventListener("mousemove", (e) => {
+  if (!ptrDown || ptrDragSent) return;
+  if (Math.hypot(e.clientX - ptrDownX, e.clientY - ptrDownY) >= 5) {
+    ptrDragSent = true;
+    const endpoint = cfg.petApiUrl ? `${cfg.petApiUrl}/drag` : "/api/drag";
+    fetch(endpoint, { method: "POST" }).catch(() => {});
+  }
+});
+
+window.addEventListener("mouseup", (e) => {
+  if (!ptrDown || e.button !== 0) return;
+  const wasDrag = ptrDragSent;
+  const dt = performance.now() - ptrDownAt;
+  ptrDown = false;
+  ptrDragSent = false;
+  if (!wasDrag && dt < 420) {
+    handleTouchPoke(e.clientX, e.clientY);
+  }
+});
+
+// Direct real-time TCP loopback SSE connection (zero Wails JS runtime dependency!)
+let es = null;
+function connectPetSSE() {
+  if (!cfg.petApiUrl) return;
+  if (es) { es.close(); es = null; }
+  es = new EventSource(`${cfg.petApiUrl}/events`);
+  es.onmessage = (msg) => {
+    try {
+      const ev = JSON.parse(msg.data);
+      if (!ev || !ev.type) return;
+      if (ev.type === "state" && ev.data) {
+        const d = ev.data;
+        if (d.seq > 0 && d.seq <= lastStateSeq) return;
+        if (d.seq > 0) lastStateSeq = d.seq;
+        currentState = d.state || "idle";
+        if (currentState !== "idle") {
+          clearReactionExitTimer();
+          currentBehavior = "home";
+        }
+        if (currentState === "idle" || currentState === "working") lastCuedState = null;
+        if (d.reason !== "manual_behavior") {
+          showBubble(currentState, d);
+          void handleAudio(currentState);
+        }
+        applyAnimGraph();
+      } else if (ev.type === "bounds" && ev.data) {
+        safeInsets = {
+          left: Number(ev.data.left) || 0,
+          right: Number(ev.data.right) || 0,
+          top: Number(ev.data.top) || 0,
+          bottom: Number(ev.data.bottom) || 0,
+        };
+        if (bubbleEl.classList.contains("show")) {
+          positionBubble();
+          pushHitMaskNow();
+        }
+      } else if (ev.type === "behavior" && ev.data) {
+        currentBehavior = ev.data.behavior || "home";
+        flipX = Boolean(ev.data.flipX);
+        if (ev.data.mood) currentMood = ev.data.mood;
+        forceRedraw = true;
+        applyAnimGraph();
+        if (bubbleEl.classList.contains("show")) positionBubble();
+      } else if (ev.type === "scale" && ev.data) {
+        const sc = Number(ev.data.scale);
+        if (!Number.isNaN(sc) && sc >= 0.35 && sc <= 1.0) {
+          targetScale = sc;
+          forceRedraw = true;
+          if (bubbleEl.classList.contains("show")) positionBubble();
+        }
+      } else if (ev.type === "warp" && ev.data) {
+        const phase = ev.data.phase;
+        const ms = ev.data.ms || 210;
+        if (phase === "gather") {
+          startWarpAnim(1.0, ms);
+        } else if (phase === "fly") {
+          warpVal = 1.0;
+          warpAnimating = false;
+          forceRedraw = true;
+        } else if (phase === "bloom" || phase === "reset") {
+          startWarpAnim(0.0, ms);
+        }
+      } else if (ev.type === "notice" && ev.data) {
+        if (bubbleTimer) { clearTimeout(bubbleTimer); bubbleTimer = null; }
+        bubbleEl.classList.remove("error", "done", "chat");
+        bubbleOpts.innerHTML = "";
+        bubbleSub.textContent = "";
+        bubbleTitle.textContent = ev.data.title || "Iris";
+        bubbleBody.textContent = ev.data.body || "";
+        bubbleEl.classList.add("show");
+        positionBubble();
+        bubbleTimer = setTimeout(hideBubble, 3000);
+        pushHitMaskNow();
+      } else if (ev.type === "prefs" && ev.data) {
+        if (typeof ev.data.audioEnabled === "boolean") cfg.audioEnabled = ev.data.audioEnabled;
+        if (typeof ev.data.strollEnabled === "boolean") cfg.strollEnabled = ev.data.strollEnabled;
+        if (typeof ev.data.pinned === "boolean") cfg.pinned = ev.data.pinned;
+        if (ev.data.idleFrequency) cfg.idleFrequency = ev.data.idleFrequency;
+        if (ev.data.selfName) cfg.selfName = ev.data.selfName;
+        if (ev.data.userName) cfg.userName = ev.data.userName;
+        updateMenuLabels();
+      }
+    } catch {
+      // ignore malformed frames
+    }
+  };
+  es.onerror = () => {
+    if (es) { es.close(); es = null; }
+    setTimeout(connectPetSSE, 1500);
+  };
+}
+
+async function boot() {
+  const res = await fetch("/api/bootstrap");
+  cfg = await res.json();
+  currentState = cfg.state || "idle";
+  currentBehavior = cfg.behavior || "home";
+  currentMood = cfg.mood || "curious";
+  if (cfg.lastEvent && cfg.lastEvent.seq) lastStateSeq = cfg.lastEvent.seq;
+  updateMenuLabels();
+  applyAnimGraph();
+  void prefetchCoreVideos();
+  connectPetSSE();
+  requestAnimationFrame(renderLoop);
+}
+
+void boot();
+</script>
+</body>
+</html>

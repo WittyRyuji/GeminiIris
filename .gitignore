@@ -1,0 +1,17 @@
+# Build artifacts & release packages (shipped in GitHub Releases, not Git history)
+bin/
+dist/
+*.exe
+*.zip
+*.bak
+
+# Frontend dev dependencies
+src/web/node_modules/
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.tmp
+*.log

@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "companion": {
+      "command": "cmd",
+      "args": [
+        "/c",
+        "bin\\iris-companion.exe",
+        "--data_dir=${PLUGIN_DATA}",
+        "--plugin_root=${PLUGIN_ROOT}"
+      ]
+    }
+  }
+}

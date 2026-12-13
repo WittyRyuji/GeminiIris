@@ -1,0 +1,49 @@
+{
+  "iris-companion-state": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "bin\\iris-companion.exe --hook SessionStart",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "bin\\iris-companion.exe --hook PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bin\\iris-companion.exe --hook PreToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bin\\iris-companion.exe --hook PostToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "bin\\iris-companion.exe --hook Stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

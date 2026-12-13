@@ -1,0 +1,844 @@
+//go:build windows
+
+package main
+
+import (
+	"bytes"
+	"image"
+	_ "image/png"
+	"math"
+	"runtime"
+	"sync"
+	"syscall"
+	"unsafe"
+)
+
+var (
+	modKernel32                 = syscall.NewLazyDLL("kernel32.dll")
+	modShell32                  = syscall.NewLazyDLL("shell32.dll")
+	procGetModuleHandleW        = modKernel32.NewProc("GetModuleHandleW")
+	procGlobalAlloc             = modKernel32.NewProc("GlobalAlloc")
+	procGlobalLock              = modKernel32.NewProc("GlobalLock")
+	procGlobalUnlock            = modKernel32.NewProc("GlobalUnlock")
+	procSetProcessDpiAwareCtx   = modUser32.NewProc("SetProcessDpiAwarenessContext")
+	procGetDpiForSystem         = modUser32.NewProc("GetDpiForSystem")
+	procRegisterClassExW        = modUser32.NewProc("RegisterClassExW")
+	procCreateWindowExW         = modUser32.NewProc("CreateWindowExW")
+	procDestroyWindow           = modUser32.NewProc("DestroyWindow")
+	procDefWindowProcW          = modUser32.NewProc("DefWindowProcW")
+	procShowWindow              = modUser32.NewProc("ShowWindow")
+	procSetForegroundWindow     = modUser32.NewProc("SetForegroundWindow")
+	procGetMessageW             = modUser32.NewProc("GetMessageW")
+	procTranslateMessage        = modUser32.NewProc("TranslateMessage")
+	procDispatchMessageW        = modUser32.NewProc("DispatchMessageW")
+	procPostQuitMessage         = modUser32.NewProc("PostQuitMessage")
+	procPostMessageW            = modUser32.NewProc("PostMessageW")
+	procSendMessageW            = modUser32.NewProc("SendMessageW")
+	procUpdateLayeredWindow     = modUser32.NewProc("UpdateLayeredWindow")
+	procSetWindowLongPtrW       = modUser32.NewProc("SetWindowLongPtrW")
+	procGetWindowLongPtrW       = modUser32.NewProc("GetWindowLongPtrW")
+	procLoadCursorW             = modUser32.NewProc("LoadCursorW")
+	procSetCursor               = modUser32.NewProc("SetCursor")
+	procSetCapture              = modUser32.NewProc("SetCapture")
+	procReleaseCapture          = modUser32.NewProc("ReleaseCapture")
+	procTrackMouseEvent         = modUser32.NewProc("TrackMouseEvent")
+	procGetWindowTextW          = modUser32.NewProc("GetWindowTextW")
+	procDrawTextW               = modUser32.NewProc("DrawTextW")
+	procCreatePopupMenu         = modUser32.NewProc("CreatePopupMenu")
+	procDestroyMenu             = modUser32.NewProc("DestroyMenu")
+	procAppendMenuW             = modUser32.NewProc("AppendMenuW")
+	procTrackPopupMenuEx        = modUser32.NewProc("TrackPopupMenuEx")
+	procCreateIconIndirect      = modUser32.NewProc("CreateIconIndirect")
+	procDestroyIcon             = modUser32.NewProc("DestroyIcon")
+	procOpenClipboard           = modUser32.NewProc("OpenClipboard")
+	procEmptyClipboard          = modUser32.NewProc("EmptyClipboard")
+	procSetClipboardData        = modUser32.NewProc("SetClipboardData")
+	procCloseClipboard          = modUser32.NewProc("CloseClipboard")
+	procShellNotifyIconW        = modShell32.NewProc("Shell_NotifyIconW")
+	procDwmSetWindowAttr        = modDwmapi.NewProc("DwmSetWindowAttribute")
+	procCreateCompatibleDC      = modGdi32.NewProc("CreateCompatibleDC")
+	procDeleteDC                = modGdi32.NewProc("DeleteDC")
+	procCreateDIBSection        = modGdi32.NewProc("CreateDIBSection")
+	procCreateBitmap            = modGdi32.NewProc("CreateBitmap")
+	procSelectObject            = modGdi32.NewProc("SelectObject")
+	procDeleteObject            = modGdi32.NewProc("DeleteObject")
+	procCreateSolidBrush        = modGdi32.NewProc("CreateSolidBrush")
+	procCreatePen               = modGdi32.NewProc("CreatePen")
+	procRoundRect               = modGdi32.NewProc("RoundRect")
+	procCreateFontIndirectW     = modGdi32.NewProc("CreateFontIndirectW")
+	procSetTextColor            = modGdi32.NewProc("SetTextColor")
+	procSetBkColor              = modGdi32.NewProc("SetBkColor")
+	procSetBkMode               = modGdi32.NewProc("SetBkMode")
+)
+
+const (
+	wsPopup          = 0x80000000
+	wsExLayered      = 0x00080000
+	wsExTopmost      = 0x00000008
+	wsExTransparent  = 0x00000020
+	wsExNoActivate   = 0x08000000
+	swHide           = 0
+	swShow           = 5
+	swShowNA         = 8
+	hwndTopmost      = ^uintptr(0)     // -1
+	hwndNoTopmost    = ^uintptr(1)     // -2
+	swpNoMove        = 0x0002
+	ulwAlpha         = 0x00000002
+	acSrcOver        = 0x00
+	acSrcAlpha       = 0x01
+	biRGB            = 0
+	dibRGBColors     = 0
+	idcArrow         = 32512
+	idcHand          = 32649
+	wmMouseMove      = 0x0200
+	wmLButtonDown    = 0x0201
+	wmLButtonUp      = 0x0202
+	wmRButtonUp      = 0x0205
+	wmMouseLeave     = 0x02A3
+	wmCaptureChanged = 0x0215
+	wmSetCursor      = 0x0020
+	wmAppRun         = 0x8001
+	wmAppTray        = 0x8002
+	wmAppPresent     = 0x8003
+	wmAppQuit        = 0x8004
+	tmeLeave         = 0x00000002
+
+	nimAdd           = 0x00000000
+	nimModify        = 0x00000001
+	nimDelete        = 0x00000002
+	nifMessage       = 0x00000001
+	nifIcon          = 0x00000002
+	nifTip           = 0x00000004
+	mfString         = 0x00000000
+	mfChecked        = 0x00000008
+	mfPopup          = 0x00000010
+	mfSeparator      = 0x00000800
+	tpmRightButton   = 0x0002
+	tpmReturnCmd     = 0x0100
+	tpmBottomAlign   = 0x0020
+	gmemMoveable     = 0x0002
+	cfUnicodeText    = 13
+)
+
+const (
+	trayCmdToggleVis = 1001
+	trayCmdHome      = 1002
+	trayCmdCorner    = 1003
+	trayCmdAudio     = 1004
+	trayCmdStroll    = 1005
+	trayCmdGhost     = 1006
+	trayCmdPin       = 1007
+	trayCmdSettings  = 1008
+	trayCmdBehStroll = 1010
+	trayCmdBehTop    = 1011
+	trayCmdBehBot    = 1012
+	trayCmdBehRight  = 1013
+	trayCmdBehLeft   = 1014
+	trayCmdSizeS     = 1020
+	trayCmdSizeM     = 1021
+	trayCmdSizeL     = 1022
+	trayCmdStateIdle = 1030
+	trayCmdStateWork = 1031
+	trayCmdStateAsk  = 1032
+	trayCmdStateDone = 1033
+	trayCmdStateErr  = 1034
+	trayCmdQuit      = 1099
+)
+
+type wndClassExW struct {
+	CbSize        uint32
+	Style         uint32
+	LpfnWndProc   uintptr
+	CbClsExtra    int32
+	CbWndExtra    int32
+	HInstance     uintptr
+	HIcon         uintptr
+	HCursor       uintptr
+	HbrBackground uintptr
+	LpszMenuName  *uint16
+	LpszClassName *uint16
+	HIconSm       uintptr
+}
+
+type winMsg struct {
+	Hwnd    uintptr
+	Message uint32
+	WParam  uintptr
+	LParam  uintptr
+	Time    uint32
+	Pt      winPoint
+}
+
+type winSize struct {
+	CX, CY int32
+}
+
+type blendFunction struct {
+	BlendOp             byte
+	BlendFlags          byte
+	SourceConstantAlpha byte
+	AlphaFormat         byte
+}
+
+type bitmapInfoHeader struct {
+	BiSize          uint32
+	BiWidth         int32
+	BiHeight        int32
+	BiPlanes        uint16
+	BiBitCount      uint16
+	BiCompression   uint32
+	BiSizeImage     uint32
+	BiXPelsPerMeter int32
+	BiYPelsPerMeter int32
+	BiClrUsed       uint32
+	BiClrImportant  uint32
+}
+
+type bitmapInfo struct {
+	BmiHeader bitmapInfoHeader
+	BmiColors [1]uint32
+}
+
+type iconInfo struct {
+	FIcon    int32
+	XHotspot uint32
+	YHotspot uint32
+	HbmMask  uintptr
+	HbmColor uintptr
+}
+
+type notifyIconDataW struct {
+	CbSize           uint32
+	Hwnd             uintptr
+	UID              uint32
+	UFlags           uint32
+	UCallbackMessage uint32
+	HIcon            uintptr
+	SzTip            [128]uint16
+	DwState          uint32
+	DwStateMask      uint32
+	SzInfo           [256]uint16
+	UVersion         uint32
+	SzInfoTitle      [64]uint16
+	DwInfoFlags      uint32
+}
+
+type trackMouseEventStruct struct {
+	CbSize      uint32
+	DwFlags     uint32
+	HwndTrack   uintptr
+	DwHoverTime uint32
+}
+
+func mustUTF16Ptr(s string) *uint16 {
+	p, _ := syscall.UTF16PtrFromString(s)
+	return p
+}
+
+func enablePerMonitorDPIv2() float64 {
+	// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+	const dpiAwarePMv2 = ^uintptr(3)
+	procSetProcessDpiAwareCtx.Call(dpiAwarePMv2)
+	dpi, _, _ := procGetDpiForSystem.Call()
+	if dpi < 96 || dpi > 480 {
+		return 1.0
+	}
+	return float64(dpi) / 96.0
+}
+
+func loadStandardCursor(id uintptr) uintptr {
+	h, _, _ := procLoadCursorW.Call(0, id)
+	return h
+}
+
+func setClipboardTextW(text string) {
+	u16, err := syscall.UTF16FromString(text)
+	if err != nil || len(u16) == 0 {
+		return
+	}
+	r, _, _ := procOpenClipboard.Call(0)
+	if r == 0 {
+		return
+	}
+	defer procCloseClipboard.Call()
+	procEmptyClipboard.Call()
+
+	byteLen := uintptr(len(u16) * 2)
+	hMem, _, _ := procGlobalAlloc.Call(gmemMoveable, byteLen)
+	if hMem == 0 {
+		return
+	}
+	ptr, _, _ := procGlobalLock.Call(hMem)
+	if ptr == 0 {
+		return
+	}
+	dst := unsafe.Slice((*uint16)(ptrFromUintptr(ptr)), len(u16))
+	copy(dst, u16)
+	procGlobalUnlock.Call(hMem)
+	procSetClipboardData.Call(cfUnicodeText, hMem)
+}
+
+func createIconFromPNG(pngBytes []byte) uintptr {
+	img, _, err := image.Decode(bytes.NewReader(pngBytes))
+	if err != nil {
+		return 0
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return 0
+	}
+	screenDC, _, _ := procGetDC.Call(0)
+	defer procReleaseDC.Call(0, screenDC)
+
+	var bi bitmapInfo
+	bi.BmiHeader.BiSize = uint32(unsafe.Sizeof(bi.BmiHeader))
+	bi.BmiHeader.BiWidth = int32(w)
+	bi.BmiHeader.BiHeight = -int32(h)
+	bi.BmiHeader.BiPlanes = 1
+	bi.BmiHeader.BiBitCount = 32
+	bi.BmiHeader.BiCompression = biRGB
+
+	var bits unsafe.Pointer
+	hColor, _, _ := procCreateDIBSection.Call(screenDC, uintptr(unsafe.Pointer(&bi)), dibRGBColors, uintptr(unsafe.Pointer(&bits)), 0, 0)
+	if hColor == 0 || bits == nil {
+		return 0
+	}
+	defer procDeleteObject.Call(hColor)
+
+	dst := unsafe.Slice((*byte)(bits), w*h*4)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			r, g, bl, a := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			off := (y*w + x) * 4
+			dst[off] = byte(bl >> 8)
+			dst[off+1] = byte(g >> 8)
+			dst[off+2] = byte(r >> 8)
+			dst[off+3] = byte(a >> 8)
+		}
+	}
+	hMask, _, _ := procCreateBitmap.Call(uintptr(w), uintptr(h), 1, 1, 0)
+	if hMask == 0 {
+		return 0
+	}
+	defer procDeleteObject.Call(hMask)
+
+	ii := iconInfo{FIcon: 1, HbmMask: hMask, HbmColor: hColor}
+	hIcon, _, _ := procCreateIconIndirect.Call(uintptr(unsafe.Pointer(&ii)))
+	return hIcon
+}
+
+// NativePetWindow owns the Win32 WS_EX_LAYERED HWND, 32bpp PARGB DIBSection, and system tray icon.
+// NativePetWindow 托管原生 Win32 透明分层窗口、32bpp 预乘 DIB 画布与系统托盘图标。
+type NativePetWindow struct {
+	ctrl         *PetController
+	hwnd         uintptr
+	hIcon        uintptr
+	dpiScale     float64
+	trackingLeave bool
+
+	// DIB surface owned by UI thread; stagingBuf written by render goroutine under bufMu.
+	bufMu      sync.Mutex
+	stagingW   int
+	stagingH   int
+	stagingBuf []byte
+
+	memDC     uintptr
+	dibBmp    uintptr
+	oldBmp    uintptr
+	dibBits   []byte
+	dibW      int
+	dibH      int
+
+	uiQueueMu sync.Mutex
+	uiQueue   []func()
+}
+
+var (
+	activeNativeWinMu sync.RWMutex
+	activeNativeWin   *NativePetWindow
+	petWndRegOnce     sync.Once
+	petWndClsName     = mustUTF16Ptr("IrisNativeDesktopPetClass")
+)
+
+func newNativePetWindow(ctrl *PetController, dpiScale float64) *NativePetWindow {
+	return &NativePetWindow{
+		ctrl:     ctrl,
+		dpiScale: dpiScale,
+	}
+}
+
+func (w *NativePetWindow) HWND() uintptr {
+	return w.hwnd
+}
+
+func (w *NativePetWindow) LogicalToPhysical(lw, lh int) (int, int) {
+	pw := int(math.Round(float64(lw) * w.dpiScale))
+	ph := int(math.Round(float64(lh) * w.dpiScale))
+	if pw < 120 {
+		pw = 120
+	}
+	if ph < 200 {
+		ph = 200
+	}
+	return pw, ph
+}
+
+func (w *NativePetWindow) RunOnUI(fn func()) {
+	if fn == nil || w.hwnd == 0 {
+		return
+	}
+	w.uiQueueMu.Lock()
+	w.uiQueue = append(w.uiQueue, fn)
+	w.uiQueueMu.Unlock()
+	procPostMessageW.Call(w.hwnd, wmAppRun, 0, 0)
+}
+
+func (w *NativePetWindow) drainUIQueue() {
+	for {
+		w.uiQueueMu.Lock()
+		if len(w.uiQueue) == 0 {
+			w.uiQueueMu.Unlock()
+			return
+		}
+		batch := w.uiQueue
+		w.uiQueue = nil
+		w.uiQueueMu.Unlock()
+		for _, fn := range batch {
+			fn()
+		}
+	}
+}
+
+// SubmitFrame copies a rendered BGRA frame into staging and schedules UpdateLayeredWindow on the UI thread.
+func (w *NativePetWindow) SubmitFrame(buf []byte, width, height int) {
+	if w.hwnd == 0 || len(buf) < width*height*4 {
+		return
+	}
+	w.bufMu.Lock()
+	need := width * height * 4
+	if len(w.stagingBuf) != need {
+		w.stagingBuf = make([]byte, need)
+	}
+	copy(w.stagingBuf, buf[:need])
+	w.stagingW = width
+	w.stagingH = height
+	w.bufMu.Unlock()
+	procPostMessageW.Call(w.hwnd, wmAppPresent, 0, 0)
+}
+
+func (w *NativePetWindow) ensureDIB(width, height int) bool {
+	if w.memDC != 0 && w.dibBmp != 0 && w.dibW == width && w.dibH == height {
+		return true
+	}
+	w.destroyDIB()
+	screenDC, _, _ := procGetDC.Call(0)
+	if screenDC == 0 {
+		return false
+	}
+	defer procReleaseDC.Call(0, screenDC)
+
+	memDC, _, _ := procCreateCompatibleDC.Call(screenDC)
+	if memDC == 0 {
+		return false
+	}
+	var bi bitmapInfo
+	bi.BmiHeader.BiSize = uint32(unsafe.Sizeof(bi.BmiHeader))
+	bi.BmiHeader.BiWidth = int32(width)
+	bi.BmiHeader.BiHeight = -int32(height) // top-down DIB
+	bi.BmiHeader.BiPlanes = 1
+	bi.BmiHeader.BiBitCount = 32
+	bi.BmiHeader.BiCompression = biRGB
+
+	var bits unsafe.Pointer
+	bmp, _, _ := procCreateDIBSection.Call(memDC, uintptr(unsafe.Pointer(&bi)), dibRGBColors, uintptr(unsafe.Pointer(&bits)), 0, 0)
+	if bmp == 0 || bits == nil {
+		procDeleteDC.Call(memDC)
+		return false
+	}
+	oldBmp, _, _ := procSelectObject.Call(memDC, bmp)
+	w.memDC = memDC
+	w.dibBmp = bmp
+	w.oldBmp = oldBmp
+	w.dibBits = unsafe.Slice((*byte)(bits), width*height*4)
+	w.dibW = width
+	w.dibH = height
+	return true
+}
+
+func (w *NativePetWindow) destroyDIB() {
+	if w.memDC != 0 {
+		if w.oldBmp != 0 {
+			procSelectObject.Call(w.memDC, w.oldBmp)
+			w.oldBmp = 0
+		}
+		if w.dibBmp != 0 {
+			procDeleteObject.Call(w.dibBmp)
+			w.dibBmp = 0
+		}
+		procDeleteDC.Call(w.memDC)
+		w.memDC = 0
+	}
+	w.dibBits = nil
+	w.dibW, w.dibH = 0, 0
+}
+
+func (w *NativePetWindow) presentStagingOnUI() {
+	w.bufMu.Lock()
+	sw, sh := w.stagingW, w.stagingH
+	if sw <= 0 || sh <= 0 || len(w.stagingBuf) < sw*sh*4 {
+		w.bufMu.Unlock()
+		return
+	}
+	if !w.ensureDIB(sw, sh) {
+		w.bufMu.Unlock()
+		return
+	}
+	copy(w.dibBits, w.stagingBuf[:sw*sh*4])
+	w.bufMu.Unlock()
+
+	screenDC, _, _ := procGetDC.Call(0)
+	if screenDC == 0 {
+		return
+	}
+	defer procReleaseDC.Call(0, screenDC)
+
+	sz := winSize{CX: int32(sw), CY: int32(sh)}
+	ptSrc := winPoint{X: 0, Y: 0}
+	bf := blendFunction{BlendOp: acSrcOver, SourceConstantAlpha: 255, AlphaFormat: acSrcAlpha}
+	procUpdateLayeredWindow.Call(
+		w.hwnd,
+		screenDC,
+		0, // preserve current window screen (x, y)
+		uintptr(unsafe.Pointer(&sz)),
+		w.memDC,
+		uintptr(unsafe.Pointer(&ptSrc)),
+		0,
+		uintptr(unsafe.Pointer(&bf)),
+		ulwAlpha,
+	)
+}
+
+func (w *NativePetWindow) SetAlwaysOnTop(pinned bool) {
+	w.RunOnUI(func() {
+		after := hwndNoTopmost
+		if pinned {
+			after = hwndTopmost
+		}
+		procSetWindowPos.Call(w.hwnd, after, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+	})
+}
+
+func (w *NativePetWindow) SetGhostMode(ghost bool) {
+	w.RunOnUI(func() {
+		idx := int32(gwlExStyle)
+		ex, _, _ := procGetWindowLongPtrW.Call(w.hwnd, uintptr(idx))
+		if ghost {
+			ex |= wsExTransparent
+		} else {
+			ex &^= wsExTransparent
+		}
+		procSetWindowLongPtrW.Call(w.hwnd, uintptr(idx), ex)
+	})
+}
+
+func (w *NativePetWindow) SetVisible(vis bool) {
+	w.RunOnUI(func() {
+		if vis {
+			procShowWindow.Call(w.hwnd, swShowNA)
+		} else {
+			procShowWindow.Call(w.hwnd, swHide)
+		}
+	})
+}
+
+func (w *NativePetWindow) Quit() {
+	if w.hwnd != 0 {
+		procPostMessageW.Call(w.hwnd, wmAppQuit, 0, 0)
+	}
+}
+
+func (w *NativePetWindow) addTrayIcon() {
+	w.hIcon = createIconFromPNG(trayIconPNG)
+	var nid notifyIconDataW
+	nid.CbSize = uint32(unsafe.Sizeof(nid))
+	nid.Hwnd = w.hwnd
+	nid.UID = 1
+	nid.UFlags = nifMessage | nifIcon | nifTip
+	nid.UCallbackMessage = wmAppTray
+	nid.HIcon = w.hIcon
+	tip, _ := syscall.UTF16FromString("Iris 桌宠")
+	copy(nid.SzTip[:], tip)
+	procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+}
+
+func (w *NativePetWindow) removeTrayIcon() {
+	var nid notifyIconDataW
+	nid.CbSize = uint32(unsafe.Sizeof(nid))
+	nid.Hwnd = w.hwnd
+	nid.UID = 1
+	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+	if w.hIcon != 0 {
+		procDestroyIcon.Call(w.hIcon)
+		w.hIcon = 0
+	}
+}
+
+func (w *NativePetWindow) showTrayMenu() {
+	hMenu, _, _ := procCreatePopupMenu.Call()
+	if hMenu == 0 {
+		return
+	}
+	defer procDestroyMenu.Call(hMenu)
+
+	addItem := func(m uintptr, flags uintptr, id uintptr, label string) {
+		procAppendMenuW.Call(m, flags, id, uintptr(unsafe.Pointer(mustUTF16Ptr(label))))
+	}
+	addSep := func(m uintptr) {
+		procAppendMenuW.Call(m, mfSeparator, 0, 0)
+	}
+	chk := func(on bool) uintptr {
+		if on {
+			return mfString | mfChecked
+		}
+		return mfString
+	}
+
+	c := w.ctrl
+	c.mu.RLock()
+	audioOn := c.audioEnabled
+	strollOn := c.strollEnabled
+	ghostOn := c.ghostMode
+	pinOn := c.pinned
+	c.mu.RUnlock()
+
+	addItem(hMenu, mfString, trayCmdToggleVis, "显示 / 隐藏 Iris")
+	addItem(hMenu, mfString, trayCmdHome, "回到记忆工位")
+	addItem(hMenu, mfString, trayCmdCorner, "恢复默认右下角")
+	addSep(hMenu)
+	addItem(hMenu, chk(audioOn), trayCmdAudio, "语音提醒（含德语嘀咕）")
+	addItem(hMenu, chk(strollOn), trayCmdStroll, "自主遛弯 & 趴边偷看")
+	addItem(hMenu, chk(ghostOn), trayCmdGhost, "完全鼠标穿透")
+	addItem(hMenu, chk(pinOn), trayCmdPin, "始终置顶")
+	addItem(hMenu, mfString, trayCmdSettings, "偏好设置…")
+	addSep(hMenu)
+
+	playSub, _, _ := procCreatePopupMenu.Call()
+	addItem(playSub, mfString, trayCmdBehStroll, "沿桌面逛一逛")
+	addItem(playSub, mfString, trayCmdBehTop, "趴在活动窗口顶上")
+	addItem(playSub, mfString, trayCmdBehBot, "趴在任务栏底边")
+	addItem(playSub, mfString, trayCmdBehRight, "去屏幕右边偷看")
+	addItem(playSub, mfString, trayCmdBehLeft, "去屏幕左边偷看")
+	addItem(hMenu, mfPopup, playSub, "互动玩法")
+
+	sizeSub, _, _ := procCreatePopupMenu.Call()
+	addItem(sizeSub, mfString, trayCmdSizeS, "小巧 (190×340)")
+	addItem(sizeSub, mfString, trayCmdSizeM, "标准 (240×430)")
+	addItem(sizeSub, mfString, trayCmdSizeL, "较大 (300×535)")
+	addItem(hMenu, mfPopup, sizeSub, "体型大小")
+
+	testSub, _, _ := procCreatePopupMenu.Call()
+	addItem(testSub, mfString, trayCmdStateIdle, "待机 (Idle)")
+	addItem(testSub, mfString, trayCmdStateWork, "巴洛克宫廷椅施法 (Working)")
+	addItem(testSub, mfString, trayCmdStateAsk, "疑问气泡 (Asking)")
+	addItem(testSub, mfString, trayCmdStateDone, "收椅微笑 (Done)")
+	addItem(testSub, mfString, trayCmdStateErr, "低头扶额 (Error)")
+	addItem(hMenu, mfPopup, testSub, "状态动作预览")
+
+	addSep(hMenu)
+	addItem(hMenu, mfString, trayCmdQuit, "退出桌宠")
+
+	cx, cy, _ := getCursorPos()
+	procSetForegroundWindow.Call(w.hwnd)
+	cmd, _, _ := procTrackPopupMenuEx.Call(hMenu, tpmRightButton|tpmReturnCmd|tpmBottomAlign, uintptr(cx), uintptr(cy), w.hwnd, 0)
+	switch cmd {
+	case trayCmdToggleVis:
+		c.toggleVisible()
+	case trayCmdHome:
+		c.returnHome(false)
+	case trayCmdCorner:
+		c.returnHome(true)
+	case trayCmdAudio:
+		c.executeAction("toggle_audio", "")
+	case trayCmdStroll:
+		c.executeAction("toggle_stroll", "")
+	case trayCmdGhost:
+		c.toggleGhostMode()
+	case trayCmdPin:
+		c.executeAction("toggle_pin", "")
+	case trayCmdSettings:
+		c.openSettingsUI()
+	case trayCmdBehStroll:
+		c.executeAction("behavior", "stroll")
+	case trayCmdBehTop:
+		c.executeAction("behavior", "peek_window_top")
+	case trayCmdBehBot:
+		c.executeAction("behavior", "peek_bottom")
+	case trayCmdBehRight:
+		c.executeAction("behavior", "peek_right")
+	case trayCmdBehLeft:
+		c.executeAction("behavior", "peek_left")
+	case trayCmdSizeS:
+		c.executeAction("size", "s")
+	case trayCmdSizeM:
+		c.executeAction("size", "m")
+	case trayCmdSizeL:
+		c.executeAction("size", "l")
+	case trayCmdStateIdle:
+		go c.sendManualState("idle")
+	case trayCmdStateWork:
+		go c.sendManualState("working")
+	case trayCmdStateAsk:
+		go c.sendManualState("asking")
+	case trayCmdStateDone:
+		go c.sendManualState("done")
+	case trayCmdStateErr:
+		go c.sendManualState("error")
+	case trayCmdQuit:
+		c.executeAction("quit", "")
+	}
+}
+
+// Run creates the Win32 layered window on a locked OS thread and executes the Windows message loop.
+func (w *NativePetWindow) Run(onReady func()) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	petWndRegOnce.Do(func() {
+		wc := wndClassExW{
+			CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+			LpfnWndProc:   syscall.NewCallback(petWndProc),
+			HInstance:     hInst,
+			HCursor:       loadStandardCursor(idcArrow),
+			LpszClassName: petWndClsName,
+		}
+		procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	})
+
+	activeNativeWinMu.Lock()
+	activeNativeWin = w
+	activeNativeWinMu.Unlock()
+
+	physW, physH := w.LogicalToPhysical(w.ctrl.width, w.ctrl.height)
+	hx, hy := w.ctrl.homePositionForSize(physW, physH)
+
+	exStyle := uintptr(wsExLayered | wsExToolWindow | wsExNoActivate)
+	if w.ctrl.pinned {
+		exStyle |= wsExTopmost
+	}
+	hwnd, _, _ := procCreateWindowExW.Call(
+		exStyle,
+		uintptr(unsafe.Pointer(petWndClsName)),
+		uintptr(unsafe.Pointer(mustUTF16Ptr("Iris"))),
+		wsPopup,
+		uintptr(hx), uintptr(hy), uintptr(physW), uintptr(physH),
+		0, 0, hInst, 0,
+	)
+	if hwnd == 0 {
+		return syscall.GetLastError()
+	}
+	w.hwnd = hwnd
+	w.addTrayIcon()
+	procShowWindow.Call(hwnd, swShowNA)
+
+	if onReady != nil {
+		onReady()
+	}
+
+	var msg winMsg
+	for {
+		r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+		if int32(r) <= 0 {
+			break
+		}
+		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+	}
+
+	w.removeTrayIcon()
+	w.destroyDIB()
+	return nil
+}
+
+func signedLoHi16(lp uintptr) (int, int) {
+	x := int(int16(lp & 0xFFFF))
+	y := int(int16((lp >> 16) & 0xFFFF))
+	return x, y
+}
+
+func petWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+	activeNativeWinMu.RLock()
+	w := activeNativeWin
+	activeNativeWinMu.RUnlock()
+
+	if w != nil && (w.hwnd == 0 || hwnd == w.hwnd) {
+		switch msg {
+		case wmAppRun:
+			w.drainUIQueue()
+			return 0
+		case wmAppPresent:
+			w.presentStagingOnUI()
+			return 0
+		case wmAppQuit:
+			procDestroyWindow.Call(hwnd)
+			return 0
+		case wmDestroy:
+			procPostQuitMessage.Call(0)
+			return 0
+		case wmAppTray:
+			if lParam == wmLButtonUp {
+				w.ctrl.toggleVisible()
+			} else if lParam == wmRButtonUp {
+				w.showTrayMenu()
+			}
+			return 0
+		case wmLButtonDown:
+			x, y := signedLoHi16(lParam)
+			procSetCapture.Call(hwnd)
+			w.ctrl.onMouseDown(x, y)
+			return 0
+		case wmMouseMove:
+			x, y := signedLoHi16(lParam)
+			if !w.trackingLeave {
+				tme := trackMouseEventStruct{
+					CbSize:    uint32(unsafe.Sizeof(trackMouseEventStruct{})),
+					DwFlags:   tmeLeave,
+					HwndTrack: hwnd,
+				}
+				procTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
+				w.trackingLeave = true
+			}
+			w.ctrl.onMouseMove(x, y)
+			return 0
+		case wmLButtonUp:
+			x, y := signedLoHi16(lParam)
+			// Must dispatch onMouseUp BEFORE ReleaseCapture, because ReleaseCapture synchronously
+			// sends WM_CAPTURECHANGED which clears ptrDown!
+			w.ctrl.onMouseUp(x, y)
+			procReleaseCapture.Call()
+			return 0
+		case wmCaptureChanged:
+			w.ctrl.onMouseCaptureLost()
+			return 0
+		case wmMouseLeave:
+			w.trackingLeave = false
+			w.ctrl.onMouseLeave()
+			return 0
+		case wmRButtonUp:
+			x, y := signedLoHi16(lParam)
+			w.ctrl.onRightClick(x, y)
+			return 0
+		case wmSetCursor:
+			if w.ctrl.isHoveringInteractive() {
+				procSetCursor.Call(loadStandardCursor(idcHand))
+			} else {
+				procSetCursor.Call(loadStandardCursor(idcArrow))
+			}
+			return 1
+		}
+	}
+
+	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
+	return r
+}

@@ -6,12 +6,13 @@
 
 <p align="center">
   <strong>Windows 无边框透明桌宠 &amp; Google Antigravity 伴随插件</strong><br/>
-  Pure Go + Wails v3 · Antigravity 生命周期联动 · 分区 L2D 交互 · 零外部运行依赖
+  Pure Go 原生 Win32 + Media Foundation 引擎 · Antigravity 生命周期联动 · 分区 L2D 交互 · 零第三方依赖
 </p>
 
 <p align="center">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?logo=windows" />
-  <img alt="Pure Go" src="https://img.shields.io/badge/Core-Pure%20Go%20%2B%20Wails%20v3-00ADD8?logo=go" />
+  <img alt="Pure Go" src="https://img.shields.io/badge/Core-Pure%20Go%20Native%20Win32-00ADD8?logo=go" />
+  <img alt="Memory" src="https://img.shields.io/badge/RAM-~60%20MB%20Single%20Process-22C55E" />
   <img alt="Antigravity" src="https://img.shields.io/badge/Antigravity-MCP%20%2B%20Lifecycle%20Hooks-7C6AF6" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-green" />
 </p>
@@ -59,10 +60,19 @@
 
 ---
 
-## 资源占用说明 | GPU & iGPU Compatibility
+## 资源占用与架构说明 | Resource Footprint & Native Engine
 
-- **集显 / 轻薄本同样可流畅运行**：WebGL2 上下文显式声明 `powerPreference: "low-power"`（双显卡笔记本优先使用核显，不唤醒独显）；视频解码采用全平台硬件加速的 H.264（Intel UHD / Iris Xe、AMD Radeon 集显与独显均由固定视频解码模块处理），避免透明 WebM 回退到 CPU 软解。
-- **按需渲染与轻量内存管理**：仅在视频真正推进新帧（24fps）时通过 `texSubImage2D` 原地刷新纹理，高刷屏不空转重绘；仅常驻 2 条最高频循环片在内存中，切换结束后及时释放非活跃解码器缓冲；收到托盘隐藏时自动暂停解码与渲染循环（近零 CPU/GPU 占用）。
+v1.2.0 起彻底移除 WebView2 / Chromium 依赖，改用**纯 Go 标准库（`CGO_ENABLED=0`，零第三方 Go 依赖）+ 原生 Win32 `UpdateLayeredWindow` + Windows Media Foundation + GDI+** 单进程渲染管线：
+
+| 指标（大号 `375×669` 24fps 实测） | 数值 |
+| :--- | :--- |
+| **常驻内存（WorkingSet）** | **~57–60 MB**（多状态切换峰值 ~62 MB，零子进程） |
+| **折合单核 CPU** | **Idle 6.2%** / **Working 满载 17.5%**（8 核笔记本总占比约 1–2%） |
+| **可执行文件体积** | `iris-pet.exe` **~7.0 MB**（免 WebView2、免独立显卡，集显轻薄本即开即用） |
+| **隐藏到托盘** | 自动暂停 Media Foundation 解码与渲染循环（0% CPU） |
+
+- **单解码器 + 零冗余拷贝**：任意时刻最多仅驻留 1 个 H.264 Media Foundation 解码实例（通过 `ICodecAPI` 限流为 2 工作线程，切镜淡入前释放旧解码器仅保留末帧融合）。
+- **定点数扫描线快路径 + 轮廓 4× RGSS 超采样**：纯绿幕背景以整数 NV12 一步跳过，不透明主体走整数 BT.601 双线性插值，仅对轮廓与描边边缘启用 4× 旋转网格超采样抗锯齿，兼顾发丝/腿部边缘顺滑度与低 CPU 占用。
 
 ---
 
@@ -139,10 +149,15 @@ GeminiIris/
 ├── src/
 │   ├── main.go / mcp.go / server.go / state.go  # 纯 Go MCP Server + 状态机 + 钩子防抖
 │   └── pet/
-│       ├── main.go             # Wails v3 透明桌宠主控 + 本地 TCP SSE + 星光瞬移 + 窗顶追踪
-│       ├── hit_windows.go      # Win32 Z 序窗口识别 / DWM 可见边框 / 像素级穿透
-│       ├── pet_ui.html         # WebGL2 抠像与按需渲染 + L2D 分区交互引擎
-│       └── pet_test.go         # SSE、偏好持久化、自适应缩放与防出屏内边距单测
+│       ├── main.go                    # 纯 Go 桌宠主控、L2D 分区交互、星光瞬移、窗顶跟随与 24/60fps 渲染循环
+│       ├── mf_decoder_windows.go      # 纯 Go COM 调用 Windows Media Foundation NV12 单解码器管线
+│       ├── chroma_render.go           # 整数扫描线快路径 + 轮廓 4× RGSS 实时抠像与星光魔法球特效
+│       ├── gdiplus_ui_windows.go      # 深紫星夜气泡与自定义右键菜单（纯 Go SDF 卡片 + GDI+ 排版）
+│       ├── settings_dialog_windows.go # 暗黑沉浸式偏好设置弹窗（紫曜分段频率按钮 + 称谓配置）
+│       ├── window_windows.go          # Win32 UpdateLayeredWindow 透明窗体、DIBSection、系统托盘与剪贴板
+│       ├── audio_windows.go           # winmm.dll PlaySoundW 内存增益中德双语 WAV 语音播放
+│       ├── hit_windows.go             # Win32 Z 序窗口识别 / DWM 可见边框 / 工作区计算
+│       └── pet_test.go / mf_decoder_test.go  # 解码泄漏、L2D 点击、音频、偏好与窗顶缩放单元测试
 └── scripts/
     ├── build.ps1               # 纯 Go 编译与单元测试
     ├── install.ps1             # 一键在线 / 便携包 / 源码安装

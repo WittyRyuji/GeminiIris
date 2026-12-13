@@ -1,36 +1,28 @@
+//go:build windows
+
 package main
 
 import (
 	"bufio"
 	"bytes"
 	_ "embed"
-	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"math"
 	"math/rand"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
 //go:embed tray_icon.png
 var trayIconPNG []byte
-
-//go:embed pet_ui.html
-var petUIHTML []byte
-
-const (
-	hitMaskW = 48
-	hitMaskH = 86
-)
 
 type petServerInfo struct {
 	Addr  string `json:"addr"`
@@ -47,11 +39,6 @@ type sseStateEvent struct {
 	Question  string   `json:"question,omitempty"`
 	Options   []string `json:"options,omitempty"`
 	Timestamp int64    `json:"timestamp"`
-}
-
-type uiEvent struct {
-	Type string `json:"type"`
-	Data any    `json:"data"`
 }
 
 type safeInsets struct {
@@ -75,80 +62,218 @@ type petPrefs struct {
 	UserName      string `json:"userName,omitempty"`
 }
 
-// PetController bridges Wails v3 transparent window physics, autonomous strolling/peeking,
-// active window-top perching, remembered home position, click-through hit-testing, tray, and real TCP SSE.
-// PetController 负责统筹 Wails v3 透明窗口位移、自主遛弯/趴边/窗口顶栏趴边、记忆工位、像素穿透与实时 SSE 推送。
+type touchLine struct {
+	Body string
+	Sub  string
+}
+
+var zoneReactionClip = map[string]string{
+	"ears_flower": "green_touch_ears",
+	"headpat":     "green_touch_headpat",
+	"chest":       "green_touch_chest",
+	"hands":       "green_touch_hands",
+	"tail":        "green_touch_tail",
+	"legs":        "green_touch_legs",
+}
+
+var touchLines = map[string][]touchLine{
+	"ears_flower": {
+		{"耳朵和发饰别突然碰，很让%Self%分心。", "…nicht einfach an die Ohren fassen."},
+		{"这朵白鸢尾花弄歪了可不好看，%User%把手收回去。", "…pass auf die Iris auf."},
+		{"……行了，就这一次，%User%别得寸进尺。", "…nur dieses eine Mal."},
+	},
+	"headpat": {
+		{"……别把%Self%当小孩子摸头啊，%User%。", "…ich bin kein Kind."},
+		{"手法倒是挺轻的……咳，头发别给%Self%揉乱了。", "…eigentlich gar nicht so schlecht."},
+		{"方案还没定稿就来摸头，想敷衍%Self%吗，%User%？", "…du Schlawiner."},
+	},
+	"chest": {
+		{"……%User%，你的光标放哪儿呢？给我移开。", "…was fällt dir ein?!"},
+		{"再点一下，今晚的代码评审%Self%可不会手软。", "…unverschämt."},
+		{"收敛一点，%User%！别把场面搞得这么难看。", "…reiß dich zusammen!"},
+	},
+	"hands": {
+		{"有需要讨论的设计%User%直接开口就行，不用拉袖子。", "…brauchst du meine Hilfe?"},
+		{"写久了记得活动一下手腕，%Self%可不想看你累垮。", "…mach kurz eine Pause."},
+	},
+	"tail": {
+		{"尾巴是禁区，%User%把手拿开。", "…Finger weg vom Schwanz."},
+		{"再碰%Self%的尾巴，接下来半小时你自己查日志。", "…hmph, gemein."},
+	},
+	"legs": {
+		{"视线抬高一点，%User%，代码在屏幕上不在%Self%腿环上。", "…guck auf den Bildschirm."},
+		{"别往奇怪的地方点，你的测试都跑绿了吗，%User%？", "…konzentrier dich."},
+	},
+	"peek_top": {
+		{"趴在窗顶视野刚好，能盯着%User%有没有偷偷留坑。", "…ich sehe alles."},
+		{"别戳%Self%啦，差点从窗沿滑下去。", "…vorsichtig."},
+		{"有活要交给%Self%直接说就好，%User%。", "…sag einfach Bescheid."},
+	},
+	"peek_side": {
+		{"%Self%不是在偷看，只是例行巡检进度。", "…nur eine Routinekontrolle."},
+		{"再戳%Self%就缩回屏幕外面不管你了哦，%User%。", "…ich verstecke mich gleich."},
+		{"%User%，你这一段还要写多久？%Self%都快等困了。", "…wie lange dauert das noch?"},
+	},
+	"peek_bottom": {
+		{"搁在任务栏上待命挺省力的，%User%继续忙。", "…ganz gemütlich hier."},
+		{"%Self%是在待命，不是在摸鱼。", "…ich bin im Bereitschaftsmodus."},
+	},
+	"overpoked": {
+		{"%User%……别老是戳%Self%玩啦！正经点，脸都被你弄烫了……%Self%先躲到边上冷静一下！", "…hör endlich auf, mir ist schon ganz heiß…"},
+	},
+}
+
+// PetController coordinates the pure-Go native Win32 layered window, Media Foundation video engine,
+// real-time chroma-key & starlight orb renderer, dark glassmorphic GDI+ UI, L2D touch reactions,
+// autonomous strolling/peeking/window-top perching, audio cues, and Antigravity SSE bridge.
+// PetController 统一驱动纯 Go 原生透明窗体、Media Foundation 解码、实时抠像、深紫玻璃气泡菜单与全套桌宠状态机。
 type PetController struct {
-	mu            sync.RWMutex
-	app           *application.App
-	win           *application.WebviewWindow
-	dataDir       string
-	pluginRoot    string
-	companionURL  string
-	petAPIURL     string
+	mu           sync.RWMutex
+	win          *NativePetWindow
+	video        *VideoEngine
+	audio        *AudioPlayer
+	dataDir      string
+	pluginRoot   string
+	companionURL string
+	videos       map[string]string
+	anchors      map[string]string
+
 	hasHome       bool
 	homeX         int
 	homeY         int
-	width         int
-	height        int
+	width         int // logical width (scaled by dpiScale for physical DIB)
+	height        int // logical height
+	dpiScale      float64
 	pinned        bool
 	ghostMode     bool
 	strollEnabled bool
 	audioEnabled  bool
 	visible       bool
-	currentState  string
-	lastStateEv   sseStateEvent
-	behavior      string // "home" | "stroll" | "peek_right" | "peek_left" | "peek_bottom" | "peek_window_top"
-	peekMood      string // "curious" | "impatient" | "bored"
-	ignoringMouse   bool
-	dragging        bool
-	manualDock      bool
+	idleFrequency string
+	selfName      string
+	userName      string
+
+	currentState     string
+	currentPose      string
+	lastStateSeq     uint64
+	lastStateEv      sseStateEvent
+	behavior         string // "home" | "stroll" | "stroll_stop" | "peek_right" | "peek_left" | "peek_bottom" | "peek_window_top"
+	peekMood         string // "curious" | "impatient" | "bored"
+	flipX            bool
+	manualDock       bool
 	perchTargetHwnd  uintptr
 	perchRelX        float64
-	renderScale      float64
+	curScale         float64
+	targetScale      float64
 	lastInsets       safeInsets
 	behaviorGen      uint64
-	hitMask          []byte
 	lastUserDrag     time.Time
 	lastUserInteract time.Time
 	nextAutoAt       time.Time
-	idleFrequency    string
-	selfName         string
-	userName         string
 	rng              *rand.Rand
-	uiSubs        map[chan uiEvent]struct{}
-	audioMenuItem *application.MenuItem
-	strollItem    *application.MenuItem
-	pinItem       *application.MenuItem
+
+	// Starlight magic orb & L2D bounce animation state.
+	warpVal       float64
+	warpFrom      float64
+	warpTo        float64
+	warpStart     time.Time
+	warpDur       time.Duration
+	warpAnimating bool
+	bounceStart   time.Time
+	bounceActive  bool
+	startTime     time.Time
+
+	// Speech bubble, custom right-click menu, and interactive hit rectangles.
+	bubble      BubbleState
+	menu        ContextMenuState
+	hoverID     string
+	hitRects    []uiHitRect
+	uiDirty     bool
+
+	// L2D touch interaction state.
+	touchIdx          map[string]int
+	inTouchReaction   bool
+	pokeTimestamps    []time.Time
+	reactionExitTimer *time.Timer
+
+	// Native mouse drag / click state (owned on Win32 UI thread + protected by mu for dragging flag).
+	dragging         bool
+	ptrDown          bool
+	ptrHandledUI     bool
+	ptrDragActive    bool
+	ptrDownClientX   int
+	ptrDownClientY   int
+	ptrDownAt        time.Time
+	dragOffX         int32
+	dragOffY         int32
+	dragStartLeft    int32
+	dragStartTop     int32
+	dragDocked       bool
+	dragBeh          string
+	dragPerchTarget  uintptr
+
+	stopCh chan struct{}
 }
 
-func newPetController(pluginRoot, dataDir, companionURL string) *PetController {
+func newPetController(pluginRoot, dataDir, companionURL string, dpiScale float64) *PetController {
+	if dpiScale < 0.85 {
+		dpiScale = 1.0
+	}
 	p := &PetController{
 		dataDir:       dataDir,
 		pluginRoot:    pluginRoot,
 		companionURL:  strings.TrimRight(companionURL, "/"),
+		video:         newVideoEngine(),
+		audio:         newAudioPlayer(pluginRoot),
 		width:         240,
 		height:        430,
+		dpiScale:      dpiScale,
 		pinned:        true,
-		ghostMode:     false,
 		strollEnabled: true,
 		audioEnabled:  true,
 		visible:       true,
 		currentState:  "idle",
+		currentPose:   "idle",
 		lastStateEv:   sseStateEvent{Seq: 0, State: "idle", Detail: "待机中"},
 		behavior:      "home",
 		peekMood:      "curious",
 		perchRelX:     0.62,
-		renderScale:   1.0,
+		curScale:      1.0,
+		targetScale:   1.0,
 		idleFrequency: "relaxed",
 		selfName:      "我",
 		userName:      "Ryuji",
 		rng:           rand.New(rand.NewSource(time.Now().UnixNano())),
-		uiSubs:        make(map[chan uiEvent]struct{}),
+		touchIdx:      make(map[string]int),
+		startTime:     time.Now(),
+		uiDirty:       true,
+		stopCh:        make(chan struct{}),
 	}
+	p.videos = p.scanAssets("video", ".mp4")
+	p.anchors = p.scanAssets("anchors", ".jpg")
 	p.loadPrefs()
 	p.scheduleNextAutoLocked(true)
 	return p
+}
+
+func (p *PetController) scanAssets(sub, ext string) map[string]string {
+	out := make(map[string]string)
+	dir := filepath.Join(p.pluginRoot, "assets", sub)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return out
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasSuffix(strings.ToLower(name), ext) {
+			key := strings.TrimSuffix(name, filepath.Ext(name))
+			out[key] = filepath.Join(dir, name)
+		}
+	}
+	return out
 }
 
 func (p *PetController) prefsPath() string {
@@ -184,59 +309,6 @@ func (p *PetController) loadPrefs() {
 	}
 }
 
-func isValidIdleFrequency(f string) bool {
-	switch f {
-	case "quiet", "relaxed", "normal", "lively":
-		return true
-	}
-	return false
-}
-
-func (p *PetController) idleIntervalRangeLocked(atHome bool) (int, int) {
-	switch p.idleFrequency {
-	case "quiet": // 8 ~ 15 min
-		if atHome {
-			return 480, 900
-		}
-		return 300, 600
-	case "normal": // 2 ~ 4 min
-		if atHome {
-			return 120, 240
-		}
-		return 90, 180
-	case "lively": // 1 ~ 2 min
-		if atHome {
-			return 60, 120
-		}
-		return 45, 90
-	default: // "relaxed" (default): 4 ~ 8 min
-		if atHome {
-			return 240, 480
-		}
-		return 150, 300
-	}
-}
-
-func (p *PetController) scheduleNextAutoLocked(atHome bool) {
-	lo, hi := p.idleIntervalRangeLocked(atHome)
-	sec := lo
-	if hi > lo {
-		sec = lo + p.rng.Intn(hi-lo+1)
-	}
-	p.nextAutoAt = time.Now().Add(time.Duration(sec) * time.Second)
-}
-
-func (p *PetController) postponeAutoInteraction(minDelay time.Duration) {
-	p.mu.Lock()
-	now := time.Now()
-	p.lastUserInteract = now
-	minTarget := now.Add(minDelay)
-	if p.nextAutoAt.Before(minTarget) {
-		p.nextAutoAt = minTarget
-	}
-	p.mu.Unlock()
-}
-
 func (p *PetController) savePrefsLocked() {
 	if p.dataDir == "" {
 		return
@@ -265,163 +337,112 @@ func (p *PetController) savePrefsLocked() {
 	}
 }
 
-func (p *PetController) prefsSnapshotLocked() map[string]any {
-	return map[string]any{
-		"audioEnabled":  p.audioEnabled,
-		"strollEnabled": p.strollEnabled,
-		"pinned":        p.pinned,
-		"ghostMode":     p.ghostMode,
-		"idleFrequency": p.idleFrequency,
-		"selfName":      p.selfName,
-		"userName":      p.userName,
+func isValidIdleFrequency(f string) bool {
+	switch f {
+	case "quiet", "relaxed", "normal", "lively":
+		return true
+	}
+	return false
+}
+
+func (p *PetController) idleIntervalRangeLocked(atHome bool) (int, int) {
+	switch p.idleFrequency {
+	case "quiet":
+		if atHome {
+			return 480, 900
+		}
+		return 300, 600
+	case "normal":
+		if atHome {
+			return 120, 240
+		}
+		return 90, 180
+	case "lively":
+		if atHome {
+			return 60, 120
+		}
+		return 45, 90
+	default:
+		if atHome {
+			return 240, 480
+		}
+		return 150, 300
 	}
 }
 
-func (p *PetController) syncTrayCheckboxesLocked() {
-	if p.audioMenuItem != nil {
-		p.audioMenuItem.SetChecked(p.audioEnabled)
+func (p *PetController) scheduleNextAutoLocked(atHome bool) {
+	lo, hi := p.idleIntervalRangeLocked(atHome)
+	sec := lo
+	if hi > lo {
+		sec = lo + p.rng.Intn(hi-lo+1)
 	}
-	if p.strollItem != nil {
-		p.strollItem.SetChecked(p.strollEnabled)
-	}
-	if p.pinItem != nil {
-		p.pinItem.SetChecked(p.pinned)
-	}
+	p.nextAutoAt = time.Now().Add(time.Duration(sec) * time.Second)
 }
 
-func (p *PetController) subscribeUI() (<-chan uiEvent, func()) {
-	ch := make(chan uiEvent, 16)
+func (p *PetController) postponeAutoInteraction(minDelay time.Duration) {
 	p.mu.Lock()
-	p.uiSubs[ch] = struct{}{}
+	now := time.Now()
+	p.lastUserInteract = now
+	minTarget := now.Add(minDelay)
+	if p.nextAutoAt.Before(minTarget) {
+		p.nextAutoAt = minTarget
+	}
 	p.mu.Unlock()
-	return ch, func() {
-		p.mu.Lock()
-		if _, ok := p.uiSubs[ch]; ok {
-			delete(p.uiSubs, ch)
-			close(ch)
-		}
-		p.mu.Unlock()
-	}
 }
 
-// pushUI broadcasts a real-time event over our dedicated local TCP SSE stream (works 100% without Wails JS runtime).
-// pushUI 通过独立本地 TCP SSE 流向前端实时广播事件，完全不依赖 Wails JS Runtime 注入。
-func (p *PetController) pushUI(evType string, data any) {
-	ev := uiEvent{Type: evType, Data: data}
+func (p *PetController) physicalWindowSize() (int, int) {
 	p.mu.RLock()
-	subs := make([]chan uiEvent, 0, len(p.uiSubs))
-	for ch := range p.uiSubs {
-		subs = append(subs, ch)
-	}
+	lw, lh, sc := p.width, p.height, p.dpiScale
 	p.mu.RUnlock()
-
-	for _, ch := range subs {
-		select {
-		case ch <- ev:
-		default:
-			select {
-			case <-ch:
-			default:
-			}
-			select {
-			case ch <- ev:
-			default:
-			}
-		}
+	pw := int(math.Round(float64(lw) * sc))
+	ph := int(math.Round(float64(lh) * sc))
+	if pw < 120 {
+		pw = 120
 	}
+	if ph < 200 {
+		ph = 200
+	}
+	return pw, ph
 }
 
-// startLocalEventServer starts a real loopback TCP HTTP server for streaming SSE + instant JSON actions.
-// startLocalEventServer 启动真实本地回环 TCP HTTP 服务，提供实时 SSE 推送与瞬时菜单切换接口。
-func (p *PetController) startLocalEventServer() error {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return err
+func (p *PetController) homePositionForSize(pw, ph int) (int, int) {
+	p.mu.RLock()
+	has := p.hasHome
+	hx, hy := p.homeX, p.homeY
+	p.mu.RUnlock()
+	wa := getWorkArea()
+	if has {
+		hx = clampInt(hx, int(wa.Left)-pw/4, int(wa.Right)-pw*3/4)
+		hy = clampInt(hy, int(wa.Top)-ph/6, int(wa.Bottom)-ph*2/3)
+		return hx, hy
 	}
-	p.petAPIURL = "http://" + ln.Addr().String()
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/events", p.handleUIEventsSSE)
-	mux.HandleFunc("/action", p.handleAction)
-	mux.HandleFunc("/drag", p.handleDrag)
-	mux.HandleFunc("/hitmask", p.handleHitMask)
-
-	srv := &http.Server{
-		Handler:           withLoopbackCORS(mux),
-		ReadHeaderTimeout: 5 * time.Second,
+	x := int(wa.Right) - pw - 18
+	y := int(wa.Bottom) - ph
+	if x < int(wa.Left) {
+		x = int(wa.Left)
 	}
-	go func() {
-		_ = srv.Serve(ln)
-	}()
-	return nil
+	if y < int(wa.Top) {
+		y = int(wa.Top)
+	}
+	return x, y
 }
 
-func withLoopbackCORS(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+func (p *PetController) homePosition() (int, int) {
+	pw, ph := p.physicalWindowSize()
+	return p.homePositionForSize(pw, ph)
 }
 
-func (p *PetController) handleUIEventsSSE(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+func (p *PetController) rememberCurrentAsHome() {
+	if p.win == nil || p.win.HWND() == 0 {
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
-	ch, unsub := p.subscribeUI()
-	defer unsub()
-
-	send := func(ev uiEvent) {
-		raw, err := json.Marshal(ev)
-		if err != nil {
-			return
-		}
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
-		flusher.Flush()
-	}
-
-	// Send immediate live snapshot so the frontend is always 100% synced on connect/reconnect.
-	p.mu.RLock()
-	stEv := p.lastStateEv
-	prefsSnap := p.prefsSnapshotLocked()
-	beh := p.behavior
-	mood := p.peekMood
-	rScale := p.renderScale
-	ins := p.lastInsets
-	p.mu.RUnlock()
-
-	send(uiEvent{Type: "prefs", Data: prefsSnap})
-	send(uiEvent{Type: "scale", Data: map[string]any{"scale": rScale}})
-	send(uiEvent{Type: "bounds", Data: ins})
-	send(uiEvent{Type: "behavior", Data: map[string]any{"behavior": beh, "flipX": beh == "peek_left", "mood": mood}})
-	send(uiEvent{Type: "state", Data: stEv})
-
-	ticker := time.NewTicker(20 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case ev, open := <-ch:
-			if !open {
-				return
-			}
-			send(ev)
-		case <-ticker.C:
-			_, _ = fmt.Fprint(w, ": ping\n\n")
-			flusher.Flush()
-		}
+	if rc, ok := getWindowRect(p.win.HWND()); ok {
+		p.mu.Lock()
+		p.hasHome = true
+		p.homeX = int(rc.Left)
+		p.homeY = int(rc.Top)
+		p.savePrefsLocked()
+		p.mu.Unlock()
 	}
 }
 
@@ -444,22 +465,588 @@ func (p *PetController) resolveCompanionURL() string {
 	return "http://127.0.0.1:47921"
 }
 
-func (p *PetController) physicalWindowSize() (int, int) {
+func (p *PetController) formatDialogue(tpl string) string {
+	if tpl == "" {
+		return ""
+	}
 	p.mu.RLock()
-	win := p.win
-	w, h := p.width, p.height
+	selfLabel := strings.TrimSpace(p.selfName)
+	userLabel := strings.TrimSpace(p.userName)
 	p.mu.RUnlock()
-	if win != nil {
-		if rc, ok := getWindowRect(uintptr(win.NativeWindow())); ok {
-			pw := int(rc.Right - rc.Left)
-			ph := int(rc.Bottom - rc.Top)
-			if pw >= 120 && ph >= 200 {
-				return pw, ph
+	if selfLabel == "" {
+		selfLabel = "我"
+	}
+	if userLabel == "" {
+		userLabel = "Ryuji"
+	}
+	s := strings.ReplaceAll(tpl, "%Self%", selfLabel)
+	return strings.ReplaceAll(s, "%User%", userLabel)
+}
+
+func (p *PetController) saveSettings(freq, selfName, userName string) {
+	p.mu.Lock()
+	if isValidIdleFrequency(freq) {
+		p.idleFrequency = freq
+	}
+	if s := strings.TrimSpace(selfName); s != "" {
+		rs := []rune(s)
+		if len(rs) > 16 {
+			s = string(rs[:16])
+		}
+		p.selfName = s
+	}
+	if u := strings.TrimSpace(userName); u != "" {
+		ru := []rune(u)
+		if len(ru) > 16 {
+			u = string(ru[:16])
+		}
+		p.userName = u
+	}
+	p.scheduleNextAutoLocked(p.behavior == "home")
+	p.savePrefsLocked()
+	p.uiDirty = true
+	p.mu.Unlock()
+}
+
+func (p *PetController) openSettingsUI() {
+	if p.win == nil {
+		return
+	}
+	p.mu.Lock()
+	p.menu.Open = false
+	p.hoverID = ""
+	p.uiDirty = true
+	freq, selfN, userN, sc := p.idleFrequency, p.selfName, p.userName, p.dpiScale
+	p.mu.Unlock()
+
+	p.win.RunOnUI(func() {
+		openSettingsDialog(p.win.HWND(), sc, freq, selfN, userN, func(nf, ns, nu string) {
+			p.saveSettings(nf, ns, nu)
+		})
+	})
+}
+
+func (p *PetController) toggleVisible() {
+	p.mu.Lock()
+	p.visible = !p.visible
+	vis := p.visible
+	p.menu.Open = false
+	p.uiDirty = true
+	p.mu.Unlock()
+	p.video.SetPaused(!vis)
+	if p.win != nil {
+		p.win.SetVisible(vis)
+	}
+}
+
+func (p *PetController) toggleGhostMode() {
+	p.mu.Lock()
+	p.ghostMode = !p.ghostMode
+	g := p.ghostMode
+	p.menu.Open = false
+	p.uiDirty = true
+	p.mu.Unlock()
+	if p.win != nil {
+		p.win.SetGhostMode(g)
+	}
+}
+
+func (p *PetController) setSizePreset(lw, lh int) {
+	p.mu.Lock()
+	oldPW := int(math.Round(float64(p.width) * p.dpiScale))
+	oldPH := int(math.Round(float64(p.height) * p.dpiScale))
+	p.width, p.height = lw, lh
+	newPW := int(math.Round(float64(lw) * p.dpiScale))
+	newPH := int(math.Round(float64(lh) * p.dpiScale))
+	if p.hasHome {
+		p.homeX += (oldPW - newPW) / 2
+		p.homeY += (oldPH - newPH)
+	}
+	p.savePrefsLocked()
+	p.uiDirty = true
+	p.mu.Unlock()
+
+	if p.win != nil && p.win.HWND() != 0 {
+		hx, hy := p.homePosition()
+		p.win.RunOnUI(func() {
+			procSetWindowPos.Call(p.win.HWND(), 0, uintptr(hx), uintptr(hy), uintptr(newPW), uintptr(newPH), swpNoZOrder|swpNoActivate)
+		})
+	}
+}
+
+func (p *PetController) executeAction(action, value string) {
+	switch action {
+	case "toggle_audio":
+		p.mu.Lock()
+		p.audioEnabled = !p.audioEnabled
+		en := p.audioEnabled
+		p.menu.AudioEnabled = en
+		p.savePrefsLocked()
+		p.uiDirty = true
+		p.mu.Unlock()
+		if !en {
+			p.audio.Stop()
+		}
+	case "toggle_stroll":
+		p.mu.Lock()
+		p.strollEnabled = !p.strollEnabled
+		en := p.strollEnabled
+		p.menu.StrollEnabled = en
+		p.savePrefsLocked()
+		p.uiDirty = true
+		p.mu.Unlock()
+		if !en {
+			p.returnHome(false)
+		}
+	case "toggle_pin":
+		p.mu.Lock()
+		p.pinned = !p.pinned
+		pin := p.pinned
+		p.menu.Pinned = pin
+		p.savePrefsLocked()
+		p.uiDirty = true
+		p.mu.Unlock()
+		if p.win != nil {
+			p.win.SetAlwaysOnTop(pin)
+		}
+	case "size":
+		switch value {
+		case "s":
+			p.setSizePreset(190, 340)
+		case "l":
+			p.setSizePreset(300, 535)
+		default:
+			p.setSizePreset(240, 430)
+		}
+	case "behavior":
+		p.mu.Lock()
+		prevSt := p.currentState
+		p.currentState = "idle"
+		p.mu.Unlock()
+		if prevSt != "idle" {
+			p.hideBubble()
+		}
+		go p.triggerBehavior(value, true)
+	case "open_settings":
+		p.openSettingsUI()
+	case "hide":
+		p.mu.Lock()
+		p.visible = false
+		p.menu.Open = false
+		p.uiDirty = true
+		p.mu.Unlock()
+		p.video.SetPaused(true)
+		if p.win != nil {
+			p.win.SetVisible(false)
+		}
+	case "quit":
+		p.mu.RLock()
+		atHome := p.behavior == "home"
+		p.mu.RUnlock()
+		if atHome {
+			p.rememberCurrentAsHome()
+		}
+		p.audio.Stop()
+		p.video.Close()
+		if p.win != nil {
+			p.win.Quit()
+		}
+	}
+}
+
+// --- Starlight Warp, Scale, Bubble, and Animation Graph ---
+
+func (p *PetController) startWarp(target float64, dur time.Duration) {
+	if dur < 60*time.Millisecond {
+		dur = 60 * time.Millisecond
+	}
+	p.mu.Lock()
+	p.warpFrom = p.warpVal
+	p.warpTo = target
+	p.warpStart = time.Now()
+	p.warpDur = dur
+	p.warpAnimating = true
+	p.uiDirty = true
+	p.mu.Unlock()
+}
+
+func (p *PetController) setWarpImmediate(val float64) {
+	p.mu.Lock()
+	p.warpVal = val
+	p.warpAnimating = false
+	p.uiDirty = true
+	p.mu.Unlock()
+}
+
+func (p *PetController) triggerTouchBounce() {
+	p.mu.Lock()
+	p.bounceStart = time.Now()
+	p.bounceActive = true
+	p.uiDirty = true
+	p.mu.Unlock()
+}
+
+func (p *PetController) setRenderScale(scale float64) {
+	if scale < 0.42 {
+		scale = 0.42
+	}
+	if scale > 1.0 {
+		scale = 1.0
+	}
+	p.mu.Lock()
+	if math.Abs(p.targetScale-scale) >= 0.01 {
+		p.targetScale = scale
+		p.uiDirty = true
+	}
+	p.mu.Unlock()
+}
+
+func (p *PetController) hideBubble() {
+	p.mu.Lock()
+	if p.bubble.Visible {
+		p.bubble = BubbleState{}
+		p.uiDirty = true
+	}
+	p.mu.Unlock()
+}
+
+func (p *PetController) showChatBubble(bodyTpl, subText string, dur time.Duration) {
+	body := p.formatDialogue(bodyTpl)
+	p.mu.Lock()
+	showDe := p.rng.Float64() < 0.10
+	sub := ""
+	if showDe {
+		sub = subText
+	}
+	p.bubble = BubbleState{
+		Visible: true,
+		Mode:    "chat",
+		Body:    body,
+		Sub:     sub,
+		Expires: time.Now().Add(dur).UnixMilli(),
+	}
+	p.uiDirty = true
+	p.mu.Unlock()
+}
+
+func (p *PetController) showNoticeBubble(title, body string, dur time.Duration) {
+	p.mu.Lock()
+	p.bubble = BubbleState{
+		Visible: true,
+		Mode:    "notice",
+		Title:   title,
+		Body:    body,
+		Expires: time.Now().Add(dur).UnixMilli(),
+	}
+	p.uiDirty = true
+	p.mu.Unlock()
+}
+
+func (p *PetController) showStateBubble(ev sseStateEvent) {
+	p.mu.Lock()
+	audioOn := p.audioEnabled
+	p.mu.Unlock()
+
+	switch ev.State {
+	case "done":
+		body := ev.Detail
+		if body == "" {
+			body = "本轮任务已完成"
+		}
+		sub := ""
+		if audioOn {
+			sub = "…lob mich doch ein bisschen."
+		}
+		p.mu.Lock()
+		p.bubble = BubbleState{
+			Visible: true, Mode: "done", Title: "做好啦~", Body: body, Sub: sub,
+			Expires: time.Now().Add(5600 * time.Millisecond).UnixMilli(),
+		}
+		p.uiDirty = true
+		p.mu.Unlock()
+	case "error":
+		body := ev.Detail
+		if body == "" {
+			body = "检测到工具或执行异常"
+		}
+		sub := ""
+		if audioOn {
+			sub = "…oh nein, wie peinlich."
+		}
+		p.mu.Lock()
+		p.bubble = BubbleState{
+			Visible: true, Mode: "error", Title: "这里报错咯", Body: body, Sub: sub,
+			Expires: time.Now().Add(9000 * time.Millisecond).UnixMilli(),
+		}
+		p.uiDirty = true
+		p.mu.Unlock()
+	case "asking":
+		body := ev.Question
+		if body == "" {
+			body = ev.Detail
+		}
+		if body == "" {
+			body = "等你拍板中…"
+		}
+		sub := ""
+		if audioOn {
+			sub = "…welches magst du?"
+		}
+		opts := append([]string(nil), ev.Options...)
+		p.mu.Lock()
+		p.bubble = BubbleState{
+			Visible: true, Mode: "asking", Title: "选哪个好呢？", Body: body, Sub: sub, Options: opts,
+			Expires: 0,
+		}
+		p.uiDirty = true
+		p.mu.Unlock()
+	default:
+		p.hideBubble()
+	}
+}
+
+func (p *PetController) playVideoClip(clipKey string, loop bool, speed float64, flipX bool, onEnd func()) bool {
+	path, ok := p.videos[clipKey]
+	if !ok || path == "" {
+		return false
+	}
+	isGreen := strings.HasPrefix(clipKey, "green_")
+	return p.video.PlayClip(clipKey, path, loop, speed, flipX, isGreen, onEnd)
+}
+
+func (p *PetController) applyAnimGraph() {
+	p.mu.Lock()
+	st := p.currentState
+	beh := p.behavior
+	mood := p.peekMood
+	flip := p.flipX
+	pose := p.currentPose
+	p.mu.Unlock()
+
+	if st == "idle" && beh != "home" {
+		p.mu.Lock()
+		p.currentPose = "other"
+		p.mu.Unlock()
+		switch beh {
+		case "stroll":
+			p.video.SetMixDuration(260 * time.Millisecond)
+			if p.playVideoClip("green_walk_side", true, 1.45, flip, nil) {
+				return
+			}
+		case "stroll_stop":
+			p.video.SetMixDuration(220 * time.Millisecond)
+			if p.playVideoClip("green_walk_to_idle", false, 1.65, false, func() {
+				p.mu.Lock()
+				p.behavior = "home"
+				p.currentPose = "idle"
+				p.flipX = false
+				curSt := p.currentState
+				p.mu.Unlock()
+				if curSt == "idle" {
+					p.playVideoClip("green_idle_loop", true, 1.0, false, nil)
+				} else {
+					p.applyAnimGraph()
+				}
+			}) {
+				return
+			}
+			p.mu.Lock()
+			p.behavior = "home"
+			p.mu.Unlock()
+		case "peek_right", "peek_left":
+			p.video.SetMixDuration(180 * time.Millisecond)
+			if mood == "" {
+				mood = "curious"
+			}
+			isLeft := beh == "peek_left"
+			if p.playVideoClip("green_peek_"+mood, true, 1.0, isLeft, nil) ||
+				p.playVideoClip("green_peek_curious", true, 1.0, isLeft, nil) {
+				return
+			}
+		case "peek_bottom":
+			p.video.SetMixDuration(180 * time.Millisecond)
+			if p.playVideoClip("green_peek_bottom", true, 1.0, false, nil) {
+				return
+			}
+		case "peek_window_top":
+			p.video.SetMixDuration(180 * time.Millisecond)
+			if p.playVideoClip("green_peek_window_top", true, 1.0, false, nil) {
+				return
 			}
 		}
 	}
-	return w, h
+
+	p.mu.Lock()
+	p.flipX = false
+	p.mu.Unlock()
+	p.video.SetMixDuration(260 * time.Millisecond)
+
+	switch st {
+	case "working":
+		if pose == "idle" {
+			if p.playVideoClip("green_idle_to_working", false, 1.45, false, func() {
+				p.mu.Lock()
+				p.currentPose = "working"
+				curSt := p.currentState
+				p.mu.Unlock()
+				if curSt == "working" {
+					p.playVideoClip("green_working_baroque_loop", true, 1.0, false, nil)
+				} else {
+					p.applyAnimGraph()
+				}
+			}) {
+				p.mu.Lock()
+				p.currentPose = "working"
+				p.mu.Unlock()
+				return
+			}
+		}
+		p.mu.Lock()
+		p.currentPose = "working"
+		p.mu.Unlock()
+		if p.playVideoClip("green_working_baroque_loop", true, 1.0, false, nil) {
+			return
+		}
+	case "done":
+		if p.playVideoClip("green_working_to_done_idle", false, 1.25, false, func() {
+			p.mu.Lock()
+			p.currentPose = "idle"
+			p.currentState = "idle"
+			p.mu.Unlock()
+			p.playVideoClip("green_idle_loop", true, 1.0, false, nil)
+		}) {
+			p.mu.Lock()
+			p.currentPose = "idle"
+			p.mu.Unlock()
+			return
+		}
+		p.mu.Lock()
+		p.currentPose = "idle"
+		p.currentState = "idle"
+		p.mu.Unlock()
+	case "asking":
+		if pose == "idle" {
+			if p.playVideoClip("green_idle_to_asking", false, 1.45, false, func() {
+				p.mu.Lock()
+				p.currentPose = "asking"
+				curSt := p.currentState
+				p.mu.Unlock()
+				if curSt == "asking" {
+					p.playVideoClip("green_asking_loop", true, 1.0, false, nil)
+				} else {
+					p.applyAnimGraph()
+				}
+			}) {
+				p.mu.Lock()
+				p.currentPose = "asking"
+				p.mu.Unlock()
+				return
+			}
+		}
+		p.mu.Lock()
+		p.currentPose = "asking"
+		p.mu.Unlock()
+		if p.playVideoClip("green_asking_loop", true, 1.0, false, nil) {
+			return
+		}
+	case "error":
+		if pose == "idle" {
+			if p.playVideoClip("green_idle_to_error", false, 1.45, false, func() {
+				p.mu.Lock()
+				p.currentPose = "error"
+				curSt := p.currentState
+				p.mu.Unlock()
+				if curSt == "error" {
+					p.playVideoClip("green_error_loop", true, 1.0, false, nil)
+				} else {
+					p.applyAnimGraph()
+				}
+			}) {
+				p.mu.Lock()
+				p.currentPose = "error"
+				p.mu.Unlock()
+				return
+			}
+		}
+		p.mu.Lock()
+		p.currentPose = "error"
+		p.mu.Unlock()
+		if p.playVideoClip("green_error_loop", true, 1.0, false, nil) {
+			return
+		}
+	case "idle":
+		curKey := p.video.CurrentClipKey()
+		if curKey == "green_working_to_done_idle" || curKey == "green_walk_to_idle" {
+			return
+		}
+		if pose == "asking" {
+			if p.playVideoClip("green_asking_to_idle", false, 1.45, false, func() {
+				p.mu.Lock()
+				p.currentPose = "idle"
+				idleHome := p.currentState == "idle" && p.behavior == "home"
+				p.mu.Unlock()
+				if idleHome {
+					p.playVideoClip("green_idle_loop", true, 1.0, false, nil)
+				} else {
+					p.applyAnimGraph()
+				}
+			}) {
+				p.mu.Lock()
+				p.currentPose = "idle"
+				p.mu.Unlock()
+				return
+			}
+		}
+		if pose == "error" {
+			if p.playVideoClip("green_error_to_idle", false, 1.45, false, func() {
+				p.mu.Lock()
+				p.currentPose = "idle"
+				idleHome := p.currentState == "idle" && p.behavior == "home"
+				p.mu.Unlock()
+				if idleHome {
+					p.playVideoClip("green_idle_loop", true, 1.0, false, nil)
+				} else {
+					p.applyAnimGraph()
+				}
+			}) {
+				p.mu.Lock()
+				p.currentPose = "idle"
+				p.mu.Unlock()
+				return
+			}
+		}
+		if pose == "working" {
+			if p.playVideoClip("green_working_to_done_idle", false, 1.45, false, func() {
+				p.mu.Lock()
+				p.currentPose = "idle"
+				idleHome := p.currentState == "idle" && p.behavior == "home"
+				p.mu.Unlock()
+				if idleHome {
+					p.playVideoClip("green_idle_loop", true, 1.0, false, nil)
+				} else {
+					p.applyAnimGraph()
+				}
+			}) {
+				p.mu.Lock()
+				p.currentPose = "idle"
+				p.mu.Unlock()
+				return
+			}
+		}
+		p.mu.Lock()
+		p.currentPose = "idle"
+		p.mu.Unlock()
+		if p.playVideoClip("green_idle_loop", true, 1.0, false, nil) {
+			return
+		}
+	}
+
+	if anchorPath, ok := p.anchors["P_Green_Idle"]; ok {
+		p.video.ShowAnchor("P_Green_Idle", anchorPath, true)
+	}
 }
+
+// --- Autonomous Behavior, Starlight Teleport, Strolling, and 40Hz Window-Top Perch ---
 
 func (p *PetController) nextBehaviorGen() uint64 {
 	p.mu.Lock()
@@ -475,175 +1062,22 @@ func (p *PetController) isGenActive(gen uint64) bool {
 	return p.behaviorGen == gen && p.visible && !p.dragging
 }
 
-func (p *PetController) defaultCornerPosition() (int, int) {
-	wa := getWorkArea()
-	w, h := p.physicalWindowSize()
-	x := int(wa.Right) - w - 18
-	y := int(wa.Bottom) - h
-	if x < int(wa.Left) {
-		x = int(wa.Left)
-	}
-	if y < int(wa.Top) {
-		y = int(wa.Top)
-	}
-	return x, y
-}
-
-func (p *PetController) homePosition() (int, int) {
+func (p *PetController) isStillIdle(gen uint64) bool {
 	p.mu.RLock()
-	has := p.hasHome
-	hx, hy := p.homeX, p.homeY
-	p.mu.RUnlock()
-	if has {
-		wa := getWorkArea()
-		pw, ph := p.physicalWindowSize()
-		hx = clampInt(hx, int(wa.Left)-pw/4, int(wa.Right)-pw*3/4)
-		hy = clampInt(hy, int(wa.Top)-ph/6, int(wa.Bottom)-ph*2/3)
-		return hx, hy
-	}
-	return p.defaultCornerPosition()
-}
-
-// restoreInitialPosition places the newly created HWND at the exact saved physical (homeX, homeY)
-// without Wails logical-DIP multiplication drift across 100%/125%/150%/200% Windows DPI monitors.
-// restoreInitialPosition 在窗口句柄创建后按真实物理坐标恢复上次记忆工位，避免 Wails 启动按 DPI 二次缩放导致位置漂移。
-func (p *PetController) restoreInitialPosition() {
-	for i := 0; i < 60; i++ {
-		p.mu.RLock()
-		win := p.win
-		p.mu.RUnlock()
-		if win != nil {
-			hwnd := uintptr(win.NativeWindow())
-			if hwnd != 0 {
-				if rc, ok := getWindowRect(hwnd); ok && (rc.Right-rc.Left) >= 120 {
-					hx, hy := p.homePosition()
-					moveWindowPhysical(hwnd, int32(hx), int32(hy))
-					// Re-assert after WebView2/Wails completes initial DPI show layout.
-					for _, delay := range []time.Duration{150 * time.Millisecond, 350 * time.Millisecond} {
-						time.Sleep(delay)
-						p.mu.RLock()
-						beh := p.behavior
-						dragging := p.dragging
-						p.mu.RUnlock()
-						if beh != "home" || dragging {
-							return
-						}
-						hx, hy = p.homePosition()
-						moveWindowPhysical(hwnd, int32(hx), int32(hy))
-					}
-					return
-				}
-			}
-		}
-		time.Sleep(40 * time.Millisecond)
-	}
-}
-
-func (p *PetController) rememberCurrentAsHome() {
-	p.mu.RLock()
-	win := p.win
-	p.mu.RUnlock()
-	if win == nil {
-		return
-	}
-	hwnd := uintptr(win.NativeWindow())
-	if rc, ok := getWindowRect(hwnd); ok {
-		p.mu.Lock()
-		p.hasHome = true
-		p.homeX = int(rc.Left)
-		p.homeY = int(rc.Top)
-		p.savePrefsLocked()
-		p.mu.Unlock()
-	}
+	defer p.mu.RUnlock()
+	return p.behaviorGen == gen && p.currentState == "idle" && p.visible && !p.dragging
 }
 
 func (p *PetController) setBehavior(beh string, flipX bool, mood string) {
 	p.mu.Lock()
 	p.behavior = beh
+	p.flipX = flipX
 	if mood != "" {
 		p.peekMood = mood
 	}
-	curMood := p.peekMood
+	p.uiDirty = true
 	p.mu.Unlock()
-	p.pushUI("behavior", map[string]any{
-		"behavior": beh,
-		"flipX":    flipX,
-		"mood":     curMood,
-	})
-}
-
-func (p *PetController) setSizePreset(w, h int) {
-	p.mu.Lock()
-	oldW, oldH := p.width, p.height
-	p.width, p.height = w, h
-	win := p.win
-	if p.hasHome {
-		p.homeX += (oldW - w) / 2
-		p.homeY += (oldH - h)
-	}
-	p.savePrefsLocked()
-	p.mu.Unlock()
-	if win == nil {
-		return
-	}
-	x, y := p.homePosition()
-	win.SetSize(w, h)
-	moveWindowPhysical(uintptr(win.NativeWindow()), int32(x), int32(y))
-}
-
-// glideArcTo moves the window smoothly along a gentle upward Bezier arc (used during starlight orb flight).
-// glideArcTo 让窗口沿轻盈抛物线平滑飞抵目标点（用于星光光点瞬移飞行阶段）。
-func (p *PetController) glideArcTo(gen uint64, targetX, targetY int, duration time.Duration) bool {
-	p.mu.RLock()
-	win := p.win
-	p.mu.RUnlock()
-	if win == nil {
-		return false
-	}
-	hwnd := uintptr(win.NativeWindow())
-	rc, ok := getWindowRect(hwnd)
-	if !ok {
-		return false
-	}
-	startX, startY := int(rc.Left), int(rc.Top)
-	dx := float64(targetX - startX)
-	dy := float64(targetY - startY)
-	dist := math.Hypot(dx, dy)
-	if dist < 4 {
-		return true
-	}
-	if duration <= 0 {
-		moveWindowPhysical(hwnd, int32(targetX), int32(targetY))
-		return true
-	}
-	// Slight upward magical arc peaking at midpoint.
-	arcLift := math.Min(110.0, dist*0.16)
-	midX := (float64(startX) + float64(targetX)) * 0.5
-	midY := (float64(startY)+float64(targetY))*0.5 - arcLift
-
-	start := time.Now()
-	for {
-		if !p.isGenActive(gen) {
-			return false
-		}
-		t := float64(time.Since(start)) / float64(duration)
-		if t >= 1.0 {
-			moveWindowPhysical(hwnd, int32(targetX), int32(targetY))
-			return true
-		}
-		// Smooth ease-in-out cubic along quadratic Bezier.
-		var u float64
-		if t < 0.5 {
-			u = 4 * t * t * t
-		} else {
-			u = 1 - math.Pow(-2*t+2, 3)/2
-		}
-		inv := 1.0 - u
-		nx := inv*inv*float64(startX) + 2*inv*u*midX + u*u*float64(targetX)
-		ny := inv*inv*float64(startY) + 2*inv*u*midY + u*u*float64(targetY)
-		moveWindowPhysical(hwnd, int32(math.Round(nx)), int32(math.Round(ny)))
-		time.Sleep(9 * time.Millisecond)
-	}
+	p.applyAnimGraph()
 }
 
 func (p *PetController) sleepGen(gen uint64, d time.Duration) bool {
@@ -663,73 +1097,97 @@ func (p *PetController) sleepGen(gen uint64, d time.Duration) bool {
 	return p.isGenActive(gen)
 }
 
-// teleportTo condenses Iris into a luminous starlight orb, flies cleanly along an arc to (targetX, targetY),
-// switches pose while condensed (zero awkward pop), and blooms open at the destination.
-// teleportTo 让 Iris 聚成星光光点飞向目标位置并在光点中切换姿势，抵达后绽放展开。
-func (p *PetController) teleportTo(gen uint64, targetX, targetY int, targetBeh string, flipX bool, mood string) bool {
-	p.mu.RLock()
-	win := p.win
-	p.mu.RUnlock()
-	if win == nil {
+func (p *PetController) glideArcTo(gen uint64, targetX, targetY int, duration time.Duration) bool {
+	if p.win == nil || p.win.HWND() == 0 {
 		return false
 	}
-	hwnd := uintptr(win.NativeWindow())
+	hwnd := p.win.HWND()
+	rc, ok := getWindowRect(hwnd)
+	if !ok {
+		return false
+	}
+	startX, startY := int(rc.Left), int(rc.Top)
+	dx := float64(targetX - startX)
+	dy := float64(targetY - startY)
+	dist := math.Hypot(dx, dy)
+	if dist < 4 {
+		return true
+	}
+	if duration <= 0 {
+		moveWindowPhysical(hwnd, int32(targetX), int32(targetY))
+		return true
+	}
+	arcLift := math.Min(110.0, dist*0.16)
+	midX := (float64(startX) + float64(targetX)) * 0.5
+	midY := (float64(startY)+float64(targetY))*0.5 - arcLift
+
+	start := time.Now()
+	for {
+		if !p.isGenActive(gen) {
+			return false
+		}
+		t := float64(time.Since(start)) / float64(duration)
+		if t >= 1.0 {
+			moveWindowPhysical(hwnd, int32(targetX), int32(targetY))
+			return true
+		}
+		var u float64
+		if t < 0.5 {
+			u = 4 * t * t * t
+		} else {
+			u = 1 - math.Pow(-2*t+2, 3)/2
+		}
+		inv := 1.0 - u
+		nx := inv*inv*float64(startX) + 2*inv*u*midX + u*u*float64(targetX)
+		ny := inv*inv*float64(startY) + 2*inv*u*midY + u*u*float64(targetY)
+		moveWindowPhysical(hwnd, int32(math.Round(nx)), int32(math.Round(ny)))
+		time.Sleep(9 * time.Millisecond)
+	}
+}
+
+func (p *PetController) teleportTo(gen uint64, targetX, targetY int, targetBeh string, flipX bool, mood string) bool {
+	if p.win == nil || p.win.HWND() == 0 {
+		return false
+	}
+	hwnd := p.win.HWND()
 	rc, ok := getWindowRect(hwnd)
 	dist := 400.0
 	if ok {
 		dist = math.Hypot(float64(targetX-int(rc.Left)), float64(targetY-int(rc.Top)))
 	}
-	// If already right there, just switch pose with a tiny sparkle pulse or directly.
 	if dist < 24 {
 		p.setBehavior(targetBeh, flipX, mood)
 		return true
 	}
 
 	// 1. Gather into starlight orb (210ms).
-	p.pushUI("warp", map[string]any{"phase": "gather", "ms": 210})
+	p.startWarp(1.0, 210*time.Millisecond)
 	if !p.sleepGen(gen, 215*time.Millisecond) {
-		p.pushUI("warp", map[string]any{"phase": "reset", "ms": 140})
+		p.startWarp(0.0, 140*time.Millisecond)
 		return false
 	}
 
-	// 2. Fly to exact target while condensed as a starlight orb; only commit target pose once arrived!
+	// 2. Fly to target while condensed as a luminous orb.
 	flyMs := int(math.Max(260, math.Min(440, dist*0.24)))
-	p.pushUI("warp", map[string]any{"phase": "fly", "ms": flyMs})
+	p.setWarpImmediate(1.0)
 	if !p.glideArcTo(gen, targetX, targetY, time.Duration(flyMs)*time.Millisecond) {
-		p.pushUI("warp", map[string]any{"phase": "reset", "ms": 140})
+		p.startWarp(0.0, 140*time.Millisecond)
 		return false
 	}
-	// Firmly lock final physical coordinates and switch pose while still condensed as an orb.
 	moveWindowPhysical(hwnd, int32(targetX), int32(targetY))
 	p.setBehavior(targetBeh, flipX, mood)
 	if !p.sleepGen(gen, 45*time.Millisecond) {
-		p.pushUI("warp", map[string]any{"phase": "reset", "ms": 140})
+		p.startWarp(0.0, 140*time.Millisecond)
 		return false
 	}
 
-	// 3. Bloom open out of starlight at the destination (230ms).
-	p.pushUI("warp", map[string]any{"phase": "bloom", "ms": 230})
+	// 3. Bloom open out of starlight (230ms).
+	p.startWarp(0.0, 230*time.Millisecond)
 	return true
 }
 
-func (p *PetController) setRenderScale(scale float64) {
-	if scale < 0.42 {
-		scale = 0.42
-	}
-	if scale > 1.0 {
-		scale = 1.0
-	}
-	p.mu.Lock()
-	changed := math.Abs(p.renderScale-scale) >= 0.01
-	p.renderScale = scale
-	p.mu.Unlock()
-	if changed {
-		p.pushUI("scale", map[string]any{"scale": scale})
-	}
-}
-
-// computeWindowTopPlacement calculates exact physical (x, y) and adaptive GPU scale (0.42..1.0)
-// so Iris's horizontal forearm/hand ledge (measured at imgY=0.352 -> winY=0.404, head=0.288)
+// computeWindowTopPlacement calculates exact physical (x, y) and adaptive scale (0.42..1.0)
+// so Iris's horizontal forearm/hand ledge (imgY=0.352 -> winY=0.404, head=0.288)
 // stays flush on fgRC.Top while her head auto-shrinks gracefully if top headroom is tight.
 func computeWindowTopPlacement(fgRC, wa winRect, physW, physH int, relX float64) (int, int, float64) {
 	const (
@@ -768,7 +1226,6 @@ func computeWindowTopPlacement(fgRC, wa winRect, physW, physH int, relX float64)
 	centerX = clampInt(centerX, visLeft+effHalfW, visRight-effHalfW)
 	targetX := centerX - physW/2
 
-	// Forearm ledge pivot sits at winLedgeFrac (40.4%) of physical window height.
 	targetY := int(fgRC.Top) - int(math.Round(float64(physH)*winLedgeFrac))
 	minTop := int(wa.Top) - int(math.Round(float64(physH)*(winLedgeFrac-winHeadFrac*scale)))
 	if targetY < minTop {
@@ -785,10 +1242,9 @@ func (p *PetController) trackPerchWindow(gen uint64, targetHwnd uintptr) {
 		p.mu.RLock()
 		active := p.behaviorGen == gen && p.behavior == "peek_window_top" && p.visible && p.currentState == "idle"
 		dragging := p.dragging
-		win := p.win
 		relX := p.perchRelX
 		p.mu.RUnlock()
-		if !active || win == nil {
+		if !active || p.win == nil || p.win.HWND() == 0 {
 			return
 		}
 		if dragging {
@@ -807,7 +1263,7 @@ func (p *PetController) trackPerchWindow(gen uint64, targetHwnd uintptr) {
 		tx, ty, scale := computeWindowTopPlacement(fgRC, wa, physW, physH, relX)
 		p.setRenderScale(scale)
 		if absInt(tx-lastX) >= 1 || absInt(ty-lastY) >= 1 {
-			moveWindowPhysical(uintptr(win.NativeWindow()), int32(tx), int32(ty))
+			moveWindowPhysical(p.win.HWND(), int32(tx), int32(ty))
 			lastX, lastY = tx, ty
 		}
 	}
@@ -842,8 +1298,6 @@ func clamp01(v float64) float64 {
 	return v
 }
 
-// computeSafeInsets returns normalized (0..1) fractions of the pet window currently clipped outside the monitor work area.
-// computeSafeInsets 计算桌宠窗口当前超出屏幕工作区的四边比例，用于前端气泡/菜单严格避开屏幕裁切。
 func computeSafeInsets(rc, wa winRect) safeInsets {
 	w := float64(rc.Right - rc.Left)
 	h := float64(rc.Bottom - rc.Top)
@@ -858,77 +1312,6 @@ func computeSafeInsets(rc, wa winRect) safeInsets {
 	}
 }
 
-func (p *PetController) syncSafeInsets(rc winRect) {
-	wa := getWorkArea()
-	ins := computeSafeInsets(rc, wa)
-	p.mu.Lock()
-	changed := math.Abs(ins.Left-p.lastInsets.Left) >= 0.004 ||
-		math.Abs(ins.Right-p.lastInsets.Right) >= 0.004 ||
-		math.Abs(ins.Top-p.lastInsets.Top) >= 0.004 ||
-		math.Abs(ins.Bottom-p.lastInsets.Bottom) >= 0.004
-	if changed {
-		p.lastInsets = ins
-	}
-	p.mu.Unlock()
-	if changed {
-		p.pushUI("bounds", ins)
-	}
-}
-
-func (p *PetController) startHitTestLoop() {
-	ticker := time.NewTicker(33 * time.Millisecond)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		p.mu.RLock()
-		win := p.win
-		ghost := p.ghostMode
-		mask := p.hitMask
-		prevIgnore := p.ignoringMouse
-		p.mu.RUnlock()
-		if win == nil {
-			continue
-		}
-
-		hwnd := uintptr(win.NativeWindow())
-		rc, okRect := getWindowRect(hwnd)
-		if okRect {
-			p.syncSafeInsets(rc)
-		}
-
-		var wantIgnore bool
-		if ghost {
-			wantIgnore = true
-		} else if isLeftMouseDown() {
-			wantIgnore = false
-		} else if len(mask) == hitMaskW*hitMaskH && okRect {
-			cx, cy, okCur := getCursorPos()
-			if okCur {
-				winW := int(rc.Right - rc.Left)
-				winH := int(rc.Bottom - rc.Top)
-				if winW > 0 && winH > 0 && cx >= rc.Left && cx < rc.Right && cy >= rc.Top && cy < rc.Bottom {
-					relX := float64(cx-rc.Left) / float64(winW)
-					relY := float64(cy-rc.Top) / float64(winH)
-					mx := int(relX * float64(hitMaskW))
-					my := int(relY * float64(hitMaskH))
-					if mx >= 0 && mx < hitMaskW && my >= 0 && my < hitMaskH {
-						wantIgnore = mask[my*hitMaskW+mx] < 24
-					}
-				} else {
-					wantIgnore = false
-				}
-			}
-		}
-
-		if wantIgnore != prevIgnore {
-			p.mu.Lock()
-			p.ignoringMouse = wantIgnore
-			p.mu.Unlock()
-			win.SetIgnoreMouseEvents(wantIgnore)
-		}
-	}
-}
-
 func (p *PetController) randomPeekMood() string {
 	moods := []string{"curious", "impatient", "bored"}
 	p.mu.Lock()
@@ -936,233 +1319,11 @@ func (p *PetController) randomPeekMood() string {
 	return moods[p.rng.Intn(len(moods))]
 }
 
-func (p *PetController) triggerBehavior(kind string, manual bool) {
-	p.mu.RLock()
-	win := p.win
-	p.mu.RUnlock()
-	if win == nil {
-		return
-	}
-	gen := p.nextBehaviorGen()
-	wa := getWorkArea()
-	physW, physH := p.physicalWindowSize()
-	_, homeY := p.homePosition()
-	walkY := clampInt(homeY, int(wa.Top), int(wa.Bottom)-physH)
-	hwnd := uintptr(win.NativeWindow())
-
-	switch kind {
-	case "stroll":
-		p.mu.Lock()
-		p.manualDock = false
-		p.perchTargetHwnd = 0
-		p.mu.Unlock()
-		p.setRenderScale(1.0)
-		minX := int(wa.Left) + int(float64(wa.Right-wa.Left)*0.14)
-		maxX := int(wa.Right) - physW - 24
-		if maxX <= minX {
-			p.setBehavior("home", false, "")
-			return
-		}
-		curX := minX
-		if rc, ok := getWindowRect(hwnd); ok {
-			curX = int(rc.Left)
-		}
-		// Pick a clean single-pass strolling distance (~0.9x..1.6x body width) so walking finishes smoothly without loop hitches.
-		targetX := minX
-		p.mu.Lock()
-		for tries := 0; tries < 8; tries++ {
-			cand := minX + p.rng.Intn(maxX-minX)
-			targetX = cand
-			d := absInt(cand - curX)
-			if d >= int(float64(physW)*0.9) && d <= int(float64(physW)*1.6) {
-				break
-			}
-		}
-		p.mu.Unlock()
-		movingRight := targetX > curX
-		if p.walkHorizontallyTo(gen, targetX, walkY) && p.isStillIdle(gen) {
-			// When walking left (un-mirrored), play exact-seam walk_to_idle; when walking right,
-			// crossfade smoothly into un-mirrored idle using independent per-slot flip uniforms.
-			if !movingRight && p.hasGreenVideo("green_walk_to_idle") {
-				p.setBehavior("stroll_stop", false, "")
-				if p.sleepGen(gen, 2400*time.Millisecond) && p.isStillIdle(gen) {
-					p.setBehavior("home", false, "")
-				}
-			} else {
-				p.setBehavior("home", false, "")
-			}
-		}
-
-	case "peek_side":
-		// Pick the nearest monitor edge (or toggle to the opposite edge if already side-peeking).
-		p.mu.RLock()
-		curBeh := p.behavior
-		p.mu.RUnlock()
-		if curBeh == "peek_right" {
-			p.triggerBehavior("peek_left", manual)
-			return
-		}
-		if curBeh == "peek_left" {
-			p.triggerBehavior("peek_right", manual)
-			return
-		}
-		curCenter := int(wa.Right)
-		if rc, ok := getWindowRect(hwnd); ok {
-			curCenter = int(rc.Left+rc.Right) / 2
-		}
-		midX := int(wa.Left+wa.Right) / 2
-		if curCenter < midX {
-			p.triggerBehavior("peek_left", manual)
-		} else {
-			p.triggerBehavior("peek_right", manual)
-		}
-
-	case "peek_side_impatient":
-		// Triggered after a chest poke finishes: huff and zip to nearest screen edge pouting!
-		p.mu.Lock()
-		p.manualDock = false
-		p.perchTargetHwnd = 0
-		p.mu.Unlock()
-		p.setRenderScale(1.0)
-		curCenter := int(wa.Right)
-		if rc, ok := getWindowRect(hwnd); ok {
-			curCenter = int(rc.Left+rc.Right) / 2
-		}
-		midX := int(wa.Left+wa.Right) / 2
-		edgeY := clampInt(walkY, int(wa.Top)+20, int(wa.Bottom)-physH)
-		if curCenter < midX {
-			edgeX := int(wa.Left) - int(math.Round(float64(physW)*0.065))
-			p.teleportTo(gen, edgeX, edgeY, "peek_left", true, "impatient")
-		} else {
-			edgeX := int(wa.Right) - int(math.Round(float64(physW)*0.935))
-			p.teleportTo(gen, edgeX, edgeY, "peek_right", false, "impatient")
-		}
-
-	case "peek_right":
-		p.mu.Lock()
-		p.manualDock = manual
-		p.perchTargetHwnd = 0
-		p.mu.Unlock()
-		p.setRenderScale(1.0)
-		// Measured flat vertical body cut in P_Green_Peek*.jpg is at imgX = 0.935.
-		edgeX := int(wa.Right) - int(math.Round(float64(physW)*0.935))
-		edgeY := clampInt(walkY, int(wa.Top)+20, int(wa.Bottom)-physH)
-		p.teleportTo(gen, edgeX, edgeY, "peek_right", false, p.randomPeekMood())
-
-	case "peek_left":
-		p.mu.Lock()
-		p.manualDock = manual
-		p.perchTargetHwnd = 0
-		p.mu.Unlock()
-		p.setRenderScale(1.0)
-		// Mirrored flat vertical body cut is at imgX = 0.065 -> flush with monitor left bezel wa.Left.
-		edgeX := int(wa.Left) - int(math.Round(float64(physW)*0.065))
-		edgeY := clampInt(walkY, int(wa.Top)+20, int(wa.Bottom)-physH)
-		p.teleportTo(gen, edgeX, edgeY, "peek_left", true, p.randomPeekMood())
-
-	case "peek_bottom":
-		p.mu.Lock()
-		p.manualDock = manual
-		p.perchTargetHwnd = 0
-		p.mu.Unlock()
-		p.setRenderScale(1.0)
-		minX := int(wa.Left) + 40
-		maxX := int(wa.Right) - physW - 40
-		targetX := int(wa.Right) - physW - 80
-		if maxX > minX {
-			p.mu.Lock()
-			targetX = minX + p.rng.Intn(maxX-minX)
-			p.mu.Unlock()
-		}
-		// Folded forearms sit at ~94.5% of physical window height -> align flush with top edge of taskbar (wa.Bottom).
-		targetY := int(wa.Bottom) - int(math.Round(float64(physH)*0.945))
-		p.teleportTo(gen, targetX, targetY, "peek_bottom", false, "")
-
-	case "peek_window_top":
-		targetHwnd, fgRC, ok := getPerchableTopWindow(hwnd, physW, physH)
-		if !ok {
-			if manual {
-				p.pushUI("notice", map[string]any{
-					"title": "找不到可趴的窗顶哦",
-					"body":  "先把一个应用窗口打开到桌面上，我再趴上去~",
-				})
-				return
-			}
-			p.triggerBehavior("peek_bottom", false)
-			return
-		}
-		p.mu.Lock()
-		p.manualDock = manual
-		p.perchTargetHwnd = targetHwnd
-		p.perchRelX = 0.62
-		p.mu.Unlock()
-		targetX, targetY, scale := computeWindowTopPlacement(fgRC, wa, physW, physH, 0.62)
-		p.setRenderScale(scale)
-		if p.teleportTo(gen, targetX, targetY, "peek_window_top", false, "") {
-			go p.trackPerchWindow(gen, targetHwnd)
-		}
-
-	case "home":
-		p.returnHome(false)
-	}
-}
-
-// startBehaviorLoop polls every 5s against p.nextAutoAt so user clicks (60s cooldown)
-// and runtime idleFrequency changes take effect immediately without stale sleeps.
-// startBehaviorLoop 每 5 秒核对 nextAutoAt，确保每次点击延迟 ≥60 秒且设置修改即时生效。
-func (p *PetController) startBehaviorLoop() {
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		now := time.Now()
-		p.mu.Lock()
-		due := !now.Before(p.nextAutoAt)
-		canAct := p.strollEnabled && p.visible && p.currentState == "idle" &&
-			!p.manualDock && !p.dragging &&
-			now.Sub(p.lastUserDrag) >= 25*time.Second &&
-			now.Sub(p.lastUserInteract) >= 60*time.Second
-		beh := p.behavior
-		if !due {
-			p.mu.Unlock()
-			continue
-		}
-		if !canAct {
-			// Push slightly forward so we don't fire the instant user finishes interacting.
-			if now.Sub(p.lastUserInteract) < 60*time.Second {
-				p.nextAutoAt = p.lastUserInteract.Add(60 * time.Second)
-			}
-			p.mu.Unlock()
-			continue
-		}
-		p.scheduleNextAutoLocked(beh == "home")
-		roll := p.rng.Intn(10)
-		choices := []string{"stroll", "peek_right", "peek_left", "peek_bottom", "peek_window_top", "home"}
-		pick := choices[p.rng.Intn(len(choices))]
-		p.mu.Unlock()
-
-		if (beh == "peek_right" || beh == "peek_left") && roll < 5 {
-			p.setBehavior(beh, beh == "peek_left", p.randomPeekMood())
-			continue
-		}
-		p.triggerBehavior(pick, false)
-	}
-}
-
-func (p *PetController) isStillIdle(gen uint64) bool {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.behaviorGen == gen && p.currentState == "idle" && p.visible && !p.dragging
-}
-
 func (p *PetController) walkHorizontallyTo(gen uint64, targetX, targetY int) bool {
-	p.mu.RLock()
-	win := p.win
-	p.mu.RUnlock()
-	if win == nil {
+	if p.win == nil || p.win.HWND() == 0 {
 		return false
 	}
-	hwnd := uintptr(win.NativeWindow())
+	hwnd := p.win.HWND()
 	rc, ok := getWindowRect(hwnd)
 	if !ok {
 		return false
@@ -1176,8 +1337,6 @@ func (p *PetController) walkHorizontallyTo(gen uint64, targetX, targetY int) boo
 	movingRight := dx > 0
 	p.setBehavior("stroll", movingRight, "")
 
-	// Match horizontal ground speed 1:1 to green_walk_side.mp4 stride speed (at 1.45x playback):
-	// 1 full 2-step cycle (~0.70 * physW) takes 4.0s / 1.45 ≈ 2.76s -> ~0.254 * physW px/s.
 	physW := int(rc.Right - rc.Left)
 	if physW < 140 {
 		physW = 240
@@ -1201,7 +1360,6 @@ func (p *PetController) walkHorizontallyTo(gen uint64, targetX, targetY int) boo
 			}
 			return true
 		}
-		// Smooth ease-in/out on first & last 12% of walk so start/stop feels grounded, linear stride in middle.
 		var u float64
 		if t < 0.12 {
 			k := t / 0.12
@@ -1222,14 +1380,751 @@ func (p *PetController) walkHorizontallyTo(gen uint64, targetX, targetY int) boo
 	}
 }
 
-func (p *PetController) hasGreenVideo(name string) bool {
-	path := filepath.Join(p.pluginRoot, "assets", "video", name+".mp4")
-	_, err := os.Stat(path)
-	return err == nil
+func (p *PetController) triggerBehavior(kind string, manual bool) {
+	if p.win == nil || p.win.HWND() == 0 {
+		return
+	}
+	gen := p.nextBehaviorGen()
+	wa := getWorkArea()
+	physW, physH := p.physicalWindowSize()
+	_, homeY := p.homePosition()
+	walkY := clampInt(homeY, int(wa.Top), int(wa.Bottom)-physH)
+	hwnd := p.win.HWND()
+
+	switch kind {
+	case "stroll":
+		p.mu.Lock()
+		p.manualDock = false
+		p.perchTargetHwnd = 0
+		p.mu.Unlock()
+		p.setRenderScale(1.0)
+		minX := int(wa.Left) + int(float64(wa.Right-wa.Left)*0.14)
+		maxX := int(wa.Right) - physW - 24
+		if maxX <= minX {
+			p.setBehavior("home", false, "")
+			return
+		}
+		curX := minX
+		if rc, ok := getWindowRect(hwnd); ok {
+			curX = int(rc.Left)
+		}
+		targetX := minX
+		p.mu.Lock()
+		for tries := 0; tries < 8; tries++ {
+			cand := minX + p.rng.Intn(maxX-minX)
+			targetX = cand
+			d := absInt(cand - curX)
+			if d >= int(float64(physW)*0.9) && d <= int(float64(physW)*1.6) {
+				break
+			}
+		}
+		p.mu.Unlock()
+		movingRight := targetX > curX
+		if p.walkHorizontallyTo(gen, targetX, walkY) && p.isStillIdle(gen) {
+			if _, ok := p.videos["green_walk_to_idle"]; !movingRight && ok {
+				p.setBehavior("stroll_stop", false, "")
+				if p.sleepGen(gen, 2400*time.Millisecond) && p.isStillIdle(gen) {
+					p.setBehavior("home", false, "")
+				}
+			} else {
+				p.setBehavior("home", false, "")
+			}
+		}
+
+	case "peek_side":
+		p.mu.RLock()
+		curBeh := p.behavior
+		p.mu.RUnlock()
+		if curBeh == "peek_right" {
+			p.triggerBehavior("peek_left", manual)
+			return
+		}
+		if curBeh == "peek_left" {
+			p.triggerBehavior("peek_right", manual)
+			return
+		}
+		curCenter := int(wa.Right)
+		if rc, ok := getWindowRect(hwnd); ok {
+			curCenter = int(rc.Left+rc.Right) / 2
+		}
+		if curCenter < int(wa.Left+wa.Right)/2 {
+			p.triggerBehavior("peek_left", manual)
+		} else {
+			p.triggerBehavior("peek_right", manual)
+		}
+
+	case "peek_side_impatient":
+		p.mu.Lock()
+		p.manualDock = false
+		p.perchTargetHwnd = 0
+		p.mu.Unlock()
+		p.setRenderScale(1.0)
+		curCenter := int(wa.Right)
+		if rc, ok := getWindowRect(hwnd); ok {
+			curCenter = int(rc.Left+rc.Right) / 2
+		}
+		edgeY := clampInt(walkY, int(wa.Top)+20, int(wa.Bottom)-physH)
+		if curCenter < int(wa.Left+wa.Right)/2 {
+			edgeX := int(wa.Left) - int(math.Round(float64(physW)*0.065))
+			p.teleportTo(gen, edgeX, edgeY, "peek_left", true, "impatient")
+		} else {
+			edgeX := int(wa.Right) - int(math.Round(float64(physW)*0.935))
+			p.teleportTo(gen, edgeX, edgeY, "peek_right", false, "impatient")
+		}
+
+	case "peek_right":
+		p.mu.Lock()
+		p.manualDock = manual
+		p.perchTargetHwnd = 0
+		p.mu.Unlock()
+		p.setRenderScale(1.0)
+		edgeX := int(wa.Right) - int(math.Round(float64(physW)*0.935))
+		edgeY := clampInt(walkY, int(wa.Top)+20, int(wa.Bottom)-physH)
+		p.teleportTo(gen, edgeX, edgeY, "peek_right", false, p.randomPeekMood())
+
+	case "peek_left":
+		p.mu.Lock()
+		p.manualDock = manual
+		p.perchTargetHwnd = 0
+		p.mu.Unlock()
+		p.setRenderScale(1.0)
+		edgeX := int(wa.Left) - int(math.Round(float64(physW)*0.065))
+		edgeY := clampInt(walkY, int(wa.Top)+20, int(wa.Bottom)-physH)
+		p.teleportTo(gen, edgeX, edgeY, "peek_left", true, p.randomPeekMood())
+
+	case "peek_bottom":
+		p.mu.Lock()
+		p.manualDock = manual
+		p.perchTargetHwnd = 0
+		p.mu.Unlock()
+		p.setRenderScale(1.0)
+		minX := int(wa.Left) + 40
+		maxX := int(wa.Right) - physW - 40
+		targetX := int(wa.Right) - physW - 80
+		if maxX > minX {
+			p.mu.Lock()
+			targetX = minX + p.rng.Intn(maxX-minX)
+			p.mu.Unlock()
+		}
+		targetY := int(wa.Bottom) - int(math.Round(float64(physH)*0.945))
+		p.teleportTo(gen, targetX, targetY, "peek_bottom", false, "")
+
+	case "peek_window_top":
+		targetHwnd, fgRC, ok := getPerchableTopWindow(hwnd, physW, physH)
+		if !ok {
+			if manual {
+				p.showNoticeBubble("找不到可趴的窗顶哦", "先把一个应用窗口打开到桌面上，我再趴上去~", 3000*time.Millisecond)
+				return
+			}
+			p.triggerBehavior("peek_bottom", false)
+			return
+		}
+		p.mu.Lock()
+		p.manualDock = manual
+		p.perchTargetHwnd = targetHwnd
+		p.perchRelX = 0.62
+		p.mu.Unlock()
+		targetX, targetY, scale := computeWindowTopPlacement(fgRC, wa, physW, physH, 0.62)
+		p.setRenderScale(scale)
+		if p.teleportTo(gen, targetX, targetY, "peek_window_top", false, "") {
+			go p.trackPerchWindow(gen, targetHwnd)
+		}
+
+	case "home":
+		p.returnHome(false)
+	}
+}
+
+func (p *PetController) startBehaviorLoop() {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-p.stopCh:
+			return
+		case <-ticker.C:
+		}
+		now := time.Now()
+		p.mu.Lock()
+		due := !now.Before(p.nextAutoAt)
+		canAct := p.strollEnabled && p.visible && p.currentState == "idle" &&
+			!p.manualDock && !p.dragging && !p.menu.Open &&
+			now.Sub(p.lastUserDrag) >= 25*time.Second &&
+			now.Sub(p.lastUserInteract) >= 60*time.Second
+		beh := p.behavior
+		if !due {
+			p.mu.Unlock()
+			continue
+		}
+		if !canAct {
+			if now.Sub(p.lastUserInteract) < 60*time.Second {
+				p.nextAutoAt = p.lastUserInteract.Add(60 * time.Second)
+			}
+			p.mu.Unlock()
+			continue
+		}
+		p.scheduleNextAutoLocked(beh == "home")
+		roll := p.rng.Intn(10)
+		choices := []string{"stroll", "peek_right", "peek_left", "peek_bottom", "peek_window_top", "home"}
+		pick := choices[p.rng.Intn(len(choices))]
+		p.mu.Unlock()
+
+		if (beh == "peek_right" || beh == "peek_left") && roll < 5 {
+			p.setBehavior(beh, beh == "peek_left", p.randomPeekMood())
+			continue
+		}
+		p.triggerBehavior(pick, false)
+	}
+}
+
+// --- 6-Zone L2D Touch Interaction ---
+
+func (p *PetController) clearReactionExitTimer() {
+	p.mu.Lock()
+	if p.reactionExitTimer != nil {
+		p.reactionExitTimer.Stop()
+		p.reactionExitTimer = nil
+	}
+	p.mu.Unlock()
+}
+
+func (p *PetController) pickTouchLine(zone string) touchLine {
+	bank, ok := touchLines[zone]
+	if !ok || len(bank) == 0 {
+		bank = touchLines["headpat"]
+	}
+	p.mu.Lock()
+	idx := p.touchIdx[zone] % len(bank)
+	p.touchIdx[zone] = idx + 1
+	p.mu.Unlock()
+	return bank[idx]
+}
+
+// detectTouchZone maps window-local (clientX, clientY) to exact measured UV zones from P_Green_Idle.jpg.
+func detectTouchZone(clientX, clientY, winW, winH int, curScale float64, flipActive bool, behavior string) string {
+	canvasTop := float64(winH) * 0.08
+	canvasH := math.Max(1, float64(winH)-canvasTop)
+	u := float64(clientX) / math.Max(1, float64(winW))
+	v := (float64(clientY) - canvasTop) / canvasH
+
+	sc := math.Max(0.35, math.Min(1.0, curScale))
+	if sc < 0.999 {
+		u = 0.5 + (u-0.5)/sc
+		v = 0.352 + (v-0.352)/sc
+	}
+	if flipActive {
+		u = 1.0 - u
+	}
+
+	switch behavior {
+	case "peek_window_top":
+		return "peek_top"
+	case "peek_bottom":
+		return "peek_bottom"
+	case "peek_right", "peek_left":
+		return "peek_side"
+	}
+
+	// 1. Cat ears & white iris flower.
+	if v >= 0.07 && v <= 0.195 && u >= 0.30 && u <= 0.405 {
+		return "ears_flower"
+	}
+	if v >= 0.07 && v <= 0.205 && u >= 0.515 && u <= 0.67 {
+		return "ears_flower"
+	}
+	// 2. Head crown hair & face.
+	if v >= 0.08 && v <= 0.285 && u >= 0.32 && u <= 0.65 {
+		return "headpat"
+	}
+	// 3. Chest bodice.
+	if v > 0.285 && v <= 0.44 && u >= 0.37 && u <= 0.60 {
+		return "chest"
+	}
+	// 4. Fluffy tail (checked BEFORE legs!).
+	if v >= 0.61 && v <= 0.79 && u >= 0.56 && u <= 0.86 {
+		return "tail"
+	}
+	// 5. Sleeves / hands / long side hair.
+	if v > 0.285 && v <= 0.60 && (u < 0.37 || u > 0.60) {
+		return "hands"
+	}
+	return "legs"
+}
+
+func (p *PetController) triggerHuffFleeToEdge(followUpTpl, followUpGerman string) {
+	p.mu.Lock()
+	p.inTouchReaction = false
+	p.mu.Unlock()
+	go func() {
+		p.triggerBehavior("peek_side_impatient", false)
+		time.Sleep(680 * time.Millisecond)
+		p.mu.RLock()
+		ok := p.currentState == "idle" && (p.behavior == "peek_left" || p.behavior == "peek_right")
+		p.mu.RUnlock()
+		if ok {
+			p.showChatBubble(followUpTpl, followUpGerman, 3600*time.Millisecond)
+		}
+	}()
+}
+
+func (p *PetController) handleTouchPoke(clientX, clientY int) {
+	p.triggerTouchBounce()
+	p.mu.RLock()
+	st := p.currentState
+	beh := p.behavior
+	sc := p.curScale
+	p.mu.RUnlock()
+	if st == "asking" || st == "error" {
+		return
+	}
+	p.clearReactionExitTimer()
+
+	physW, physH := p.physicalWindowSize()
+	zone := detectTouchZone(clientX, clientY, physW, physH, sc, p.video.ActiveFlipX(), beh)
+	now := time.Now()
+
+	// Sliding 60s click history for all non-chest interactions (60s auto-cooldown + 15-click shy flee).
+	if zone != "chest" {
+		p.postponeAutoInteraction(60 * time.Second)
+		p.mu.Lock()
+		p.pokeTimestamps = append(p.pokeTimestamps, now)
+		kept := p.pokeTimestamps[:0]
+		for _, ts := range p.pokeTimestamps {
+			if now.Sub(ts) <= 60*time.Second {
+				kept = append(kept, ts)
+			}
+		}
+		p.pokeTimestamps = kept
+		overpoked := len(p.pokeTimestamps) >= 15
+		if overpoked {
+			p.pokeTimestamps = nil
+		}
+		p.mu.Unlock()
+
+		if overpoked {
+			ln := touchLines["overpoked"][0]
+			p.showChatBubble(ln.Body, ln.Sub, 4800*time.Millisecond)
+			if _, hasClip := p.videos["green_touch_ears"]; st == "idle" && beh == "home" && hasClip {
+				p.mu.Lock()
+				p.inTouchReaction = true
+				p.mu.Unlock()
+				p.video.SetMixDuration(180 * time.Millisecond)
+				p.playVideoClip("green_touch_ears", false, 1.0, false, nil)
+				t := time.AfterFunc(2600*time.Millisecond, func() {
+					p.mu.RLock()
+					ok := p.currentState == "idle" && p.behavior == "home"
+					p.mu.RUnlock()
+					if ok {
+						p.triggerHuffFleeToEdge("哼……%User%再乱戳%Self%，今天就只在这里盯着你干活了。", "…lass mich kurz in Ruhe.")
+					}
+				})
+				p.mu.Lock()
+				p.reactionExitTimer = t
+				p.mu.Unlock()
+			} else {
+				p.triggerHuffFleeToEdge("哼……%User%别老是逗%Self%玩啦。", "…lass mich kurz in Ruhe.")
+			}
+			return
+		}
+	}
+
+	ln := p.pickTouchLine(zone)
+	if st == "idle" && beh == "home" {
+		if clipKey, ok := zoneReactionClip[zone]; ok {
+			if _, exists := p.videos[clipKey]; exists {
+				p.mu.Lock()
+				p.inTouchReaction = true
+				p.mu.Unlock()
+				p.video.SetMixDuration(180 * time.Millisecond)
+				if zone == "chest" {
+					// Play protective blush-glare up to climax (~4.35s), then immediately zip to screen edge!
+					p.playVideoClip(clipKey, false, 1.0, false, nil)
+					t := time.AfterFunc(4350*time.Millisecond, func() {
+						p.mu.RLock()
+						ok := p.currentState == "idle" && p.behavior == "home"
+						p.mu.RUnlock()
+						if ok {
+							p.triggerHuffFleeToEdge("哼，离%User%远点。反省好了再叫%Self%。", "…Idiot.")
+						}
+					})
+					p.mu.Lock()
+					p.reactionExitTimer = t
+					p.mu.Unlock()
+				} else {
+					p.playVideoClip(clipKey, false, 1.0, false, func() {
+						p.mu.Lock()
+						p.inTouchReaction = false
+						idleHome := p.currentState == "idle" && p.behavior == "home"
+						p.mu.Unlock()
+						if idleHome {
+							p.video.SetMixDuration(200 * time.Millisecond)
+							p.playVideoClip("green_idle_loop", true, 1.0, false, nil)
+						} else {
+							p.applyAnimGraph()
+						}
+					})
+				}
+			}
+		}
+	} else if st == "idle" && (beh == "peek_right" || beh == "peek_left") {
+		order := []string{"curious", "impatient", "bored"}
+		p.mu.Lock()
+		idx := 0
+		for i, m := range order {
+			if m == p.peekMood {
+				idx = (i + 1) % len(order)
+				break
+			}
+		}
+		p.peekMood = order[idx]
+		mood := p.peekMood
+		p.mu.Unlock()
+		p.video.SetMixDuration(180 * time.Millisecond)
+		p.playVideoClip("green_peek_"+mood, true, 1.0, beh == "peek_left", nil)
+	}
+
+	p.showChatBubble(ln.Body, ln.Sub, 4600*time.Millisecond)
+}
+
+// --- Native Mouse Handling (UI overlays + constrained edge-sliding drag + L2D clicks) ---
+
+func (p *PetController) hitTestUI(x, y int) (uiHitRect, bool) {
+	p.mu.RLock()
+	rects := p.hitRects
+	p.mu.RUnlock()
+	// Check reverse order so top-most card (context menu above bubble) wins.
+	for i := len(rects) - 1; i >= 0; i-- {
+		if rects[i].contains(x, y) {
+			return rects[i], true
+		}
+	}
+	return uiHitRect{}, false
+}
+
+func (p *PetController) isHoveringInteractive() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.hoverID != ""
+}
+
+func (p *PetController) onRightClick(x, y int) {
+	p.mu.Lock()
+	p.menu = ContextMenuState{
+		Open:          true,
+		AnchorX:       x,
+		AnchorY:       y,
+		AudioEnabled:  p.audioEnabled,
+		StrollEnabled: p.strollEnabled,
+		Pinned:        p.pinned,
+	}
+	p.hoverID = ""
+	p.uiDirty = true
+	p.mu.Unlock()
+}
+
+func (p *PetController) onMouseDown(x, y int) {
+	if hr, ok := p.hitTestUI(x, y); ok {
+		p.ptrDown = true
+		p.ptrHandledUI = true
+		p.handleUIClick(hr)
+		return
+	}
+
+	p.mu.Lock()
+	wasMenuOpen := p.menu.Open
+	if wasMenuOpen {
+		p.menu.Open = false
+		p.hoverID = ""
+		p.uiDirty = true
+	}
+	p.mu.Unlock()
+	if wasMenuOpen {
+		p.ptrDown = true
+		p.ptrHandledUI = true
+		return
+	}
+
+	p.clearReactionExitTimer()
+	p.ptrDown = true
+	p.ptrHandledUI = false
+	p.ptrDragActive = false
+	p.ptrDownClientX = x
+	p.ptrDownClientY = y
+	p.ptrDownAt = time.Now()
+}
+
+func (p *PetController) handleUIClick(hr uiHitRect) {
+	switch hr.Kind {
+	case "bubble_close":
+		p.hideBubble()
+	case "bubble_opt":
+		setClipboardTextW(hr.Value)
+		p.mu.Lock()
+		p.bubble.Body = fmt.Sprintf("已复制「%s」，切回对话确认即可", hr.Value)
+		p.bubble.Options = nil
+		p.bubble.Expires = time.Now().Add(2600 * time.Millisecond).UnixMilli()
+		p.hoverID = ""
+		p.uiDirty = true
+		p.mu.Unlock()
+	case "menu_act":
+		p.executeAction(hr.Action, hr.Value)
+		if hr.Action == "hide" || hr.Action == "quit" || hr.Action == "open_settings" {
+			p.mu.Lock()
+			p.menu.Open = false
+			p.hoverID = ""
+			p.uiDirty = true
+			p.mu.Unlock()
+		}
+	case "menu_beh":
+		p.mu.Lock()
+		p.menu.Open = false
+		p.hoverID = ""
+		p.uiDirty = true
+		p.mu.Unlock()
+		p.executeAction("behavior", hr.Value)
+	case "menu_size":
+		p.mu.Lock()
+		p.menu.Open = false
+		p.hoverID = ""
+		p.uiDirty = true
+		p.mu.Unlock()
+		p.executeAction("size", hr.Value)
+	}
+}
+
+func (p *PetController) onMouseMove(x, y int) {
+	if !p.ptrDown {
+		// Hover hit-testing for bubble buttons & custom right-click menu items.
+		newHover := ""
+		if hr, ok := p.hitTestUI(x, y); ok {
+			newHover = hr.ID
+		}
+		p.mu.Lock()
+		if p.hoverID != newHover {
+			p.hoverID = newHover
+			p.uiDirty = true
+		}
+		p.mu.Unlock()
+		return
+	}
+	if p.ptrHandledUI {
+		return
+	}
+
+	if !p.ptrDragActive {
+		if math.Hypot(float64(x-p.ptrDownClientX), float64(y-p.ptrDownClientY)) < 5 {
+			return
+		}
+		p.beginNativeDrag()
+	}
+
+	if p.ptrDragActive && p.win != nil && p.win.HWND() != 0 {
+		p.updateNativeDrag()
+	}
+}
+
+func (p *PetController) beginNativeDrag() {
+	if p.win == nil || p.win.HWND() == 0 {
+		return
+	}
+	hwnd := p.win.HWND()
+	rc, okR := getWindowRect(hwnd)
+	cx, cy, okC := getCursorPos()
+	if !okR || !okC {
+		return
+	}
+	p.ptrDragActive = true
+	p.dragOffX = cx - rc.Left
+	p.dragOffY = cy - rc.Top
+	p.dragStartLeft = rc.Left
+	p.dragStartTop = rc.Top
+
+	p.mu.Lock()
+	prevBeh := p.behavior
+	isDocked := prevBeh == "peek_right" || prevBeh == "peek_left" || prevBeh == "peek_bottom" || prevBeh == "peek_window_top"
+	if !isDocked {
+		p.behaviorGen++
+		p.behavior = "home"
+		p.manualDock = false
+		p.perchTargetHwnd = 0
+	}
+	p.dragging = true
+	p.lastUserDrag = time.Now()
+	p.dragDocked = isDocked
+	p.dragBeh = prevBeh
+	p.dragPerchTarget = p.perchTargetHwnd
+	p.mu.Unlock()
+
+	p.startWarp(0.0, 100*time.Millisecond)
+	if !isDocked && prevBeh != "home" {
+		p.setRenderScale(1.0)
+		p.setBehavior("home", false, "curious")
+	}
+}
+
+func (p *PetController) updateNativeDrag() {
+	cx, cy, ok := getCursorPos()
+	if !ok {
+		return
+	}
+	hwnd := p.win.HWND()
+	physW, physH := p.physicalWindowSize()
+	rawX := int(cx - p.dragOffX)
+	rawY := int(cy - p.dragOffY)
+
+	if !p.dragDocked {
+		moveWindowPhysical(hwnd, int32(rawX), int32(rawY))
+		return
+	}
+
+	wa := getWorkArea()
+	detach := func() {
+		p.dragDocked = false
+		p.mu.Lock()
+		p.behaviorGen++
+		p.behavior = "home"
+		p.manualDock = false
+		p.perchTargetHwnd = 0
+		p.mu.Unlock()
+		p.setRenderScale(1.0)
+		p.setBehavior("home", false, "curious")
+		moveWindowPhysical(hwnd, int32(rawX), int32(rawY))
+	}
+
+	switch p.dragBeh {
+	case "peek_right", "peek_left":
+		if absInt(rawX-int(p.dragStartLeft)) > int(float64(physW)*0.42) {
+			detach()
+		} else {
+			ny := clampInt(rawY, int(wa.Top), int(wa.Bottom)-physH)
+			moveWindowPhysical(hwnd, p.dragStartLeft, int32(ny))
+		}
+	case "peek_bottom":
+		if int(p.dragStartTop)-rawY > int(float64(physH)*0.28) {
+			detach()
+		} else {
+			nx := clampInt(rawX, int(wa.Left), int(wa.Right)-physW)
+			moveWindowPhysical(hwnd, int32(nx), p.dragStartTop)
+		}
+	case "peek_window_top":
+		if rawY-int(p.dragStartTop) > int(float64(physH)*0.28) {
+			detach()
+		} else if fgRC, okFG := getVisibleWindowRect(p.dragPerchTarget); okFG {
+			visLeft := max(int(fgRC.Left), int(wa.Left))
+			visRight := min(int(fgRC.Right), int(wa.Right))
+			span := math.Max(1.0, float64(visRight-visLeft))
+			rel := float64(rawX+physW/2-visLeft) / span
+			if rel < 0.08 {
+				rel = 0.08
+			}
+			if rel > 0.92 {
+				rel = 0.92
+			}
+			p.mu.Lock()
+			p.perchRelX = rel
+			p.mu.Unlock()
+			tx, ty, sc := computeWindowTopPlacement(fgRC, wa, physW, physH, rel)
+			p.setRenderScale(sc)
+			moveWindowPhysical(hwnd, int32(tx), int32(ty))
+		} else {
+			nx := clampInt(rawX, int(wa.Left), int(wa.Right)-physW)
+			moveWindowPhysical(hwnd, int32(nx), p.dragStartTop)
+		}
+	}
+}
+
+func (p *PetController) finishNativeDrag() {
+	if !p.ptrDragActive {
+		return
+	}
+	wasDocked := p.dragDocked
+	p.ptrDragActive = false
+	p.mu.Lock()
+	p.dragging = false
+	p.lastUserDrag = time.Now()
+	p.mu.Unlock()
+	if !wasDocked {
+		p.rememberCurrentAsHome()
+	}
+}
+
+func (p *PetController) onMouseUp(x, y int) {
+	if !p.ptrDown {
+		return
+	}
+	wasUI := p.ptrHandledUI
+	wasDrag := p.ptrDragActive
+	dt := time.Since(p.ptrDownAt)
+	p.ptrDown = false
+	p.ptrHandledUI = false
+	if wasDrag {
+		p.finishNativeDrag()
+		return
+	}
+	if !wasUI && dt < 420*time.Millisecond {
+		go p.handleTouchPoke(x, y)
+	}
+}
+
+func (p *PetController) onMouseCaptureLost() {
+	p.ptrDown = false
+	p.ptrHandledUI = false
+	p.finishNativeDrag()
+}
+
+func (p *PetController) onMouseLeave() {
+	p.mu.Lock()
+	if p.hoverID != "" {
+		p.hoverID = ""
+		p.uiDirty = true
+	}
+	p.mu.Unlock()
+}
+
+// --- Companion SSE Client ---
+
+func (p *PetController) handleCompanionEvent(ev sseStateEvent) {
+	p.mu.Lock()
+	if ev.Seq > 0 && ev.Seq <= p.lastStateSeq {
+		p.mu.Unlock()
+		return
+	}
+	if ev.Seq > 0 {
+		p.lastStateSeq = ev.Seq
+	}
+	st := ev.State
+	if st == "" {
+		st = "idle"
+	}
+	p.currentState = st
+	p.lastStateEv = ev
+	beh := p.behavior
+	audioOn := p.audioEnabled
+	if st != "idle" {
+		p.behavior = "home"
+	}
+	p.mu.Unlock()
+
+	if st != "idle" {
+		p.clearReactionExitTimer()
+		if beh != "home" {
+			p.returnHome(false)
+		}
+	}
+	if ev.Reason != "manual_behavior" {
+		p.showStateBubble(ev)
+		p.audio.HandleState(st, audioOn)
+	}
+	p.applyAnimGraph()
 }
 
 func (p *PetController) startSSEBridge() {
 	for {
+		select {
+		case <-p.stopCh:
+			return
+		default:
+		}
 		baseURL := p.resolveCompanionURL()
 		req, err := http.NewRequest(http.MethodGet, baseURL+"/events", nil)
 		if err != nil {
@@ -1253,15 +2148,7 @@ func (p *PetController) startSSEBridge() {
 			if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev) != nil {
 				continue
 			}
-			p.mu.Lock()
-			p.currentState = ev.State
-			p.lastStateEv = ev
-			beh := p.behavior
-			p.mu.Unlock()
-			if ev.State != "idle" && beh != "home" {
-				p.returnHome(false)
-			}
-			p.pushUI("state", ev)
+			p.handleCompanionEvent(ev)
 		}
 		_ = resp.Body.Close()
 		time.Sleep(1200 * time.Millisecond)
@@ -1277,380 +2164,151 @@ func (p *PetController) sendManualState(state string) {
 	}
 }
 
-func (p *PetController) handleDrag(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	p.mu.Lock()
-	prevBeh := p.behavior
-	isDocked := prevBeh == "peek_right" || prevBeh == "peek_left" || prevBeh == "peek_bottom" || prevBeh == "peek_window_top"
-	if !isDocked {
-		p.behaviorGen++
-		p.behavior = "home"
-		p.manualDock = false
-		p.perchTargetHwnd = 0
-	}
-	p.dragging = true
-	p.lastUserDrag = time.Now()
-	targetWin := p.perchTargetHwnd
-	win := p.win
-	p.mu.Unlock()
+// --- Adaptive 24/60 FPS Pure-Go Render Loop ---
 
-	p.pushUI("warp", map[string]any{"phase": "reset", "ms": 100})
-	if !isDocked && prevBeh != "home" {
-		p.setRenderScale(1.0)
-		p.pushUI("behavior", map[string]any{"behavior": "home", "flipX": false, "mood": "curious"})
-	}
-	if win != nil {
-		hwnd := uintptr(win.NativeWindow())
-		rc, okRect := getWindowRect(hwnd)
-		sx, sy, okCur := getCursorPos()
-		if okRect && okCur {
-			offX := sx - rc.Left
-			offY := sy - rc.Top
-			startLeft, startTop := rc.Left, rc.Top
-			physW := int(rc.Right - rc.Left)
-			physH := int(rc.Bottom - rc.Top)
-			go func() {
-				docked := isDocked
-				beh := prevBeh
-				defer func() {
-					p.mu.Lock()
-					p.dragging = false
-					p.lastUserDrag = time.Now()
-					p.mu.Unlock()
-					if !docked {
-						p.rememberCurrentAsHome()
-					}
-				}()
-				for isLeftMouseDown() {
-					cx, cy, ok := getCursorPos()
-					if !ok {
-						time.Sleep(8 * time.Millisecond)
-						continue
-					}
-					rawX := int(cx - offX)
-					rawY := int(cy - offY)
-
-					if docked {
-						wa := getWorkArea()
-						switch beh {
-						case "peek_right", "peek_left":
-							// Slide vertically along screen edge; pull decisively inward (>42% width) to detach.
-							if absInt(rawX-int(startLeft)) > int(float64(physW)*0.42) {
-								docked = false
-								p.mu.Lock()
-								p.behaviorGen++
-								p.behavior = "home"
-								p.manualDock = false
-								p.mu.Unlock()
-								p.setRenderScale(1.0)
-								p.pushUI("behavior", map[string]any{"behavior": "home", "flipX": false, "mood": "curious"})
-								moveWindowPhysical(hwnd, int32(rawX), int32(rawY))
-							} else {
-								ny := clampInt(rawY, int(wa.Top), int(wa.Bottom)-physH)
-								moveWindowPhysical(hwnd, startLeft, int32(ny))
-							}
-
-						case "peek_bottom":
-							// Slide horizontally along taskbar; pull decisively upward (>28% height) to detach.
-							if int(startTop)-rawY > int(float64(physH)*0.28) {
-								docked = false
-								p.mu.Lock()
-								p.behaviorGen++
-								p.behavior = "home"
-								p.manualDock = false
-								p.mu.Unlock()
-								p.setRenderScale(1.0)
-								p.pushUI("behavior", map[string]any{"behavior": "home", "flipX": false, "mood": "curious"})
-								moveWindowPhysical(hwnd, int32(rawX), int32(rawY))
-							} else {
-								nx := clampInt(rawX, int(wa.Left), int(wa.Right)-physW)
-								moveWindowPhysical(hwnd, int32(nx), startTop)
-							}
-
-						case "peek_window_top":
-							// Slide horizontally along target window top bar (updating perchRelX); pull downward to detach.
-							if rawY-int(startTop) > int(float64(physH)*0.28) {
-								docked = false
-								p.mu.Lock()
-								p.behaviorGen++
-								p.behavior = "home"
-								p.manualDock = false
-								p.perchTargetHwnd = 0
-								p.mu.Unlock()
-								p.setRenderScale(1.0)
-								p.pushUI("behavior", map[string]any{"behavior": "home", "flipX": false, "mood": "curious"})
-								moveWindowPhysical(hwnd, int32(rawX), int32(rawY))
-							} else if fgRC, okFG := getVisibleWindowRect(targetWin); okFG {
-								visLeft := int(fgRC.Left)
-								if visLeft < int(wa.Left) {
-									visLeft = int(wa.Left)
-								}
-								visRight := int(fgRC.Right)
-								if visRight > int(wa.Right) {
-									visRight = int(wa.Right)
-								}
-								span := math.Max(1.0, float64(visRight-visLeft))
-								rel := float64(rawX+physW/2-visLeft) / span
-								if rel < 0.08 {
-									rel = 0.08
-								}
-								if rel > 0.92 {
-									rel = 0.92
-								}
-								p.mu.Lock()
-								p.perchRelX = rel
-								p.mu.Unlock()
-								tx, ty, scale := computeWindowTopPlacement(fgRC, wa, physW, physH, rel)
-								p.setRenderScale(scale)
-								moveWindowPhysical(hwnd, int32(tx), int32(ty))
-							} else {
-								nx := clampInt(rawX, int(wa.Left), int(wa.Right)-physW)
-								moveWindowPhysical(hwnd, int32(nx), startTop)
-							}
-						}
-					} else {
-						moveWindowPhysical(hwnd, int32(rawX), int32(rawY))
-					}
-					time.Sleep(8 * time.Millisecond)
-				}
-			}()
-		} else {
-			p.mu.Lock()
-			p.dragging = false
-			p.mu.Unlock()
-		}
-	} else {
-		p.mu.Lock()
-		p.dragging = false
-		p.mu.Unlock()
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (p *PetController) handleAction(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	var req struct {
-		Action        string `json:"action"`
-		Value         string `json:"value"`
-		IdleFrequency string `json:"idleFrequency"`
-		SelfName      string `json:"selfName"`
-		UserName      string `json:"userName"`
-	}
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*1024)).Decode(&req) != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	switch req.Action {
-	case "toggle_audio":
-		p.mu.Lock()
-		p.audioEnabled = !p.audioEnabled
-		p.savePrefsLocked()
-		p.syncTrayCheckboxesLocked()
-		snap := p.prefsSnapshotLocked()
-		p.mu.Unlock()
-		p.pushUI("prefs", snap)
-	case "toggle_stroll":
-		p.mu.Lock()
-		p.strollEnabled = !p.strollEnabled
-		p.savePrefsLocked()
-		p.syncTrayCheckboxesLocked()
-		en := p.strollEnabled
-		snap := p.prefsSnapshotLocked()
-		p.mu.Unlock()
-		if !en {
-			p.returnHome(false)
-		}
-		p.pushUI("prefs", snap)
-	case "toggle_pin":
-		p.mu.Lock()
-		p.pinned = !p.pinned
-		p.savePrefsLocked()
-		p.syncTrayCheckboxesLocked()
-		pinned := p.pinned
-		win := p.win
-		snap := p.prefsSnapshotLocked()
-		p.mu.Unlock()
-		if win != nil {
-			win.SetAlwaysOnTop(pinned)
-		}
-		p.pushUI("prefs", snap)
-	case "size":
-		switch req.Value {
-		case "s":
-			p.setSizePreset(190, 340)
-		case "l":
-			p.setSizePreset(300, 535)
+func (p *PetController) startRenderLoop() {
+	var frameBuf []byte
+	var cachedWA winRect
+	var lastWACheck time.Time
+	for {
+		select {
+		case <-p.stopCh:
+			return
 		default:
-			p.setSizePreset(240, 430)
 		}
-	case "touch_interact":
-		p.postponeAutoInteraction(60 * time.Second)
-	case "save_settings":
-		p.mu.Lock()
-		if isValidIdleFrequency(req.IdleFrequency) {
-			p.idleFrequency = req.IdleFrequency
-		}
-		if s := strings.TrimSpace(req.SelfName); s != "" {
-			if len([]rune(s)) > 16 {
-				s = string([]rune(s)[:16])
-			}
-			p.selfName = s
-		}
-		if u := strings.TrimSpace(req.UserName); u != "" {
-			if len([]rune(u)) > 16 {
-				u = string([]rune(u)[:16])
-			}
-			p.userName = u
-		}
-		p.scheduleNextAutoLocked(p.behavior == "home")
-		p.savePrefsLocked()
-		snap := p.prefsSnapshotLocked()
-		p.mu.Unlock()
-		p.pushUI("prefs", snap)
-	case "behavior":
-		p.mu.Lock()
-		prevSt := p.currentState
-		p.currentState = "idle"
-		p.mu.Unlock()
-		if prevSt != "idle" {
-			p.pushUI("state", sseStateEvent{Seq: 0, State: "idle", Reason: "manual_behavior"})
-		}
-		go p.triggerBehavior(req.Value, true)
-	case "reset_corner":
-		p.returnHome(true)
-	case "test_state":
-		p.sendManualState(req.Value)
-	case "hide":
-		p.mu.Lock()
-		p.visible = false
-		win := p.win
-		p.mu.Unlock()
-		if win != nil {
-			win.Hide()
-		}
-	case "quit":
+
+		now := time.Now()
 		p.mu.RLock()
-		atHome := p.behavior == "home"
+		vis := p.visible
 		p.mu.RUnlock()
-		if atHome {
-			p.rememberCurrentAsHome()
-		}
-		if p.app != nil {
-			go p.app.Quit()
-		}
-	}
-
-	p.mu.RLock()
-	resp := p.prefsSnapshotLocked()
-	p.mu.RUnlock()
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp)
-}
-
-func (p *PetController) handleHitMask(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	var req struct {
-		Mask string `json:"mask"`
-	}
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req) == nil && req.Mask != "" {
-		if decoded, err := base64.StdEncoding.DecodeString(req.Mask); err == nil && len(decoded) == hitMaskW*hitMaskH {
-			p.mu.Lock()
-			p.hitMask = decoded
-			p.mu.Unlock()
-		}
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (p *PetController) assetHandler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-cache")
-			_, _ = w.Write(petUIHTML)
-			return
-		}
-		http.NotFound(w, r)
-	})
-	mux.HandleFunc("/api/bootstrap", func(w http.ResponseWriter, _ *http.Request) {
-		companionURL := p.resolveCompanionURL()
-		videos := p.scanGreenAssets("video", ".mp4")
-		anchors := p.scanGreenAssets("anchors", ".jpg")
-		audio := p.scanGreenAssets("audio", ".wav")
-		p.mu.RLock()
-		cfg := map[string]any{
-			"companionUrl":  companionURL,
-			"petApiUrl":     p.petAPIURL,
-			"audioEnabled":  p.audioEnabled,
-			"strollEnabled": p.strollEnabled,
-			"ghostMode":     p.ghostMode,
-			"pinned":        p.pinned,
-			"idleFrequency": p.idleFrequency,
-			"selfName":      p.selfName,
-			"userName":      p.userName,
-			"state":         p.currentState,
-			"lastEvent":     p.lastStateEv,
-			"behavior":      p.behavior,
-			"mood":          p.peekMood,
-			"videos":        videos,
-			"anchors":       anchors,
-			"audio":         audio,
-		}
-		p.mu.RUnlock()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(cfg)
-	})
-	mux.HandleFunc("/api/drag", p.handleDrag)
-	mux.HandleFunc("/api/action", p.handleAction)
-	mux.HandleFunc("/api/hitmask", p.handleHitMask)
-	mux.HandleFunc("/local/", func(w http.ResponseWriter, r *http.Request) {
-		rel := strings.TrimPrefix(r.URL.Path, "/local/")
-		cleaned := filepath.Clean(filepath.FromSlash(rel))
-		if cleaned == "." || strings.HasPrefix(cleaned, "..") || filepath.IsAbs(cleaned) {
-			http.NotFound(w, r)
-			return
-		}
-		root := filepath.Join(p.pluginRoot, "assets")
-		target := filepath.Join(root, cleaned)
-		absRoot, err1 := filepath.Abs(root)
-		absTarget, err2 := filepath.Abs(target)
-		if err1 != nil || err2 != nil || !strings.HasPrefix(strings.ToLower(absTarget), strings.ToLower(absRoot+string(os.PathSeparator))) {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Cache-Control", "no-cache")
-		http.ServeFile(w, r, absTarget)
-	})
-	return mux
-}
-
-func (p *PetController) scanGreenAssets(sub, ext string) map[string]string {
-	out := make(map[string]string)
-	entries, err := os.ReadDir(filepath.Join(p.pluginRoot, "assets", sub))
-	if err != nil {
-		return out
-	}
-	for _, e := range entries {
-		if e.IsDir() {
+		if !vis || p.win == nil || p.win.HWND() == 0 {
+			time.Sleep(80 * time.Millisecond)
 			continue
 		}
-		name := e.Name()
-		if strings.HasSuffix(strings.ToLower(name), ext) {
-			key := strings.TrimSuffix(name, filepath.Ext(name))
-			out[key] = "/local/" + sub + "/" + name
+
+		if now.Sub(lastWACheck) > 1500*time.Millisecond || cachedWA.Right == 0 {
+			cachedWA = getWorkArea()
+			lastWACheck = now
+		}
+
+		// Sync safeInsets if window moved near monitor edges.
+		if rc, ok := getWindowRect(p.win.HWND()); ok {
+			ins := computeSafeInsets(rc, cachedWA)
+			p.mu.Lock()
+			if math.Abs(ins.Left-p.lastInsets.Left) >= 0.004 ||
+				math.Abs(ins.Right-p.lastInsets.Right) >= 0.004 ||
+				math.Abs(ins.Top-p.lastInsets.Top) >= 0.004 ||
+				math.Abs(ins.Bottom-p.lastInsets.Bottom) >= 0.004 {
+				p.lastInsets = ins
+				if p.bubble.Visible || p.menu.Open {
+					p.uiDirty = true
+				}
+			}
+			p.mu.Unlock()
+		}
+
+		videoDirty, cbs := p.video.Tick(now)
+		for _, cb := range cbs {
+			go cb()
+		}
+
+		// Step scale, warp, bounce, and bubble expiration.
+		p.mu.Lock()
+		dirty := videoDirty || p.uiDirty
+		p.uiDirty = false
+		highFPS := false
+
+		if p.bubble.Visible && p.bubble.Expires > 0 && now.UnixMilli() >= p.bubble.Expires {
+			p.bubble = BubbleState{}
+			dirty = true
+		}
+
+		if math.Abs(p.curScale-p.targetScale) > 0.002 {
+			p.curScale += (p.targetScale - p.curScale) * 0.24
+			if math.Abs(p.curScale-p.targetScale) <= 0.002 {
+				p.curScale = p.targetScale
+			}
+			dirty = true
+			highFPS = true
+		}
+
+		if p.warpAnimating {
+			t := math.Min(1.0, float64(now.Sub(p.warpStart))/float64(p.warpDur))
+			ease := -(math.Cos(math.Pi*t) - 1.0) * 0.5
+			p.warpVal = p.warpFrom + (p.warpTo-p.warpFrom)*ease
+			if t >= 1.0 {
+				p.warpVal = p.warpTo
+				p.warpAnimating = false
+			}
+			dirty = true
+			highFPS = true
+		} else if p.warpVal > 0.001 {
+			dirty = true
+			highFPS = true
+		}
+
+		var bounceVal float32
+		if p.bounceActive {
+			bt := float64(now.Sub(p.bounceStart)) / float64(280*time.Millisecond)
+			if bt >= 1.0 {
+				p.bounceActive = false
+			} else {
+				bounceVal = float32(math.Sin(bt*math.Pi*2.2) * math.Exp(-bt*4.2))
+				highFPS = true
+			}
+			dirty = true
+		}
+
+		curScale := p.curScale
+		warpVal := p.warpVal
+		timeSec := float32(now.Sub(p.startTime).Seconds())
+		overlayIn := UIOverlayInput{
+			DPIScale:   p.dpiScale,
+			SafeInsets: p.lastInsets,
+			Behavior:   p.behavior,
+			State:      p.currentState,
+			CurScale:   curScale,
+			Bubble:     p.bubble,
+			Menu:       p.menu,
+			HoverID:    p.hoverID,
+		}
+		p.mu.Unlock()
+
+		if dirty {
+			winW, winH := p.physicalWindowSize()
+			if len(frameBuf) != winW*winH*4 {
+				frameBuf = make([]byte, winW*winH*4)
+			}
+			var isMixing bool
+			p.video.WithFrames(now, func(snap renderSnapshot) {
+				isMixing = snap.isMixing
+				RenderCharacterLayer(frameBuf, winW, winH, snap, RenderParams{
+					Scale:   float32(curScale),
+					Bounce:  bounceVal,
+					Warp:    float32(warpVal),
+					TimeSec: timeSec,
+				})
+			})
+			if isMixing {
+				highFPS = true
+			}
+
+			overlayIn.WinW = winW
+			overlayIn.WinH = winH
+			hits := RenderUIOverlay(frameBuf, overlayIn)
+			p.mu.Lock()
+			p.hitRects = hits
+			p.mu.Unlock()
+
+			p.win.SubmitFrame(frameBuf, winW, winH)
+		}
+
+		if highFPS {
+			time.Sleep(16 * time.Millisecond)
+		} else {
+			time.Sleep(41 * time.Millisecond)
 		}
 	}
-	return out
 }
 
 func absInt(v int) int {
@@ -1694,176 +2352,31 @@ func main() {
 		dataDir = filepath.Join(home, ".gemini", "antigravity", "plugin_data", "iris-companion")
 	}
 
+	dpiScale := enablePerMonitorDPIv2()
 	defer enableHighResTimer()()
 
-	ctrl := newPetController(pluginRoot, dataDir, companionURL)
-	if err := ctrl.startLocalEventServer(); err != nil {
-		fmt.Fprintf(os.Stderr, "iris-pet event server failed: %v\n", err)
-		os.Exit(1)
+	// Cap Go scheduler P count & heap so high-core desktops stay ultra-lean in both threads and RAM.
+	if runtime.GOMAXPROCS(0) > 4 {
+		runtime.GOMAXPROCS(4)
 	}
+	debug.SetGCPercent(50)
+	debug.SetMemoryLimit(64 << 20)
 
-	app := application.New(application.Options{
-		Name:        "Iris Desktop Pet",
-		Description: "Transparent frameless 3D cel-shaded desktop mascot for Iris",
-		Assets: application.AssetOptions{
-			Handler: ctrl.assetHandler(),
-		},
-	})
-	ctrl.app = app
-
-	hx, hy := ctrl.homePosition()
-	win := app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Name:                       "iris-pet",
-		Title:                      "Iris",
-		Width:                      ctrl.width,
-		Height:                     ctrl.height,
-		InitialPosition:            application.WindowXY,
-		X:                          hx,
-		Y:                          hy,
-		Frameless:                  true,
-		AlwaysOnTop:                ctrl.pinned,
-		DisableResize:              true,
-		DefaultContextMenuDisabled: true,
-		BackgroundType:             application.BackgroundTypeTransparent,
-		BackgroundColour:           application.NewRGBA(0, 0, 0, 0),
-		URL:                        "/",
-		Windows: application.WindowsWindow{
-			HiddenOnTaskbar:                   true,
-			DisableFramelessWindowDecorations: true,
-			DisableIcon:                       true,
-			DisableMenu:                       true,
-		},
-	})
+	ctrl := newPetController(pluginRoot, dataDir, companionURL, dpiScale)
+	win := newNativePetWindow(ctrl, dpiScale)
 	ctrl.win = win
 
-	tray := app.SystemTray.New()
-	tray.SetIcon(trayIconPNG)
-	tray.SetTooltip("Iris 桌宠")
-
-	menu := app.NewMenu()
-	menu.Add("显示 / 隐藏 Iris").OnClick(func(_ *application.Context) {
-		ctrl.mu.Lock()
-		ctrl.visible = !ctrl.visible
-		vis := ctrl.visible
-		ctrl.mu.Unlock()
-		if vis {
-			win.Show()
-		} else {
-			win.Hide()
-		}
+	err := win.Run(func() {
+		ctrl.applyAnimGraph()
+		go ctrl.startRenderLoop()
+		go ctrl.startSSEBridge()
+		go ctrl.startBehaviorLoop()
 	})
-	menu.Add("回到记忆工位").OnClick(func(_ *application.Context) {
-		ctrl.returnHome(false)
-	})
-	menu.Add("恢复默认右下角").OnClick(func(_ *application.Context) {
-		ctrl.returnHome(true)
-	})
-	menu.AddSeparator()
-
-	audioItem := menu.AddCheckbox("语音提醒（含德语嘀咕）", ctrl.audioEnabled)
-	ctrl.audioMenuItem = audioItem
-	audioItem.OnClick(func(_ *application.Context) {
-		ctrl.mu.Lock()
-		ctrl.audioEnabled = audioItem.Checked()
-		ctrl.savePrefsLocked()
-		snap := ctrl.prefsSnapshotLocked()
-		ctrl.mu.Unlock()
-		ctrl.pushUI("prefs", snap)
-	})
-
-	strollItem := menu.AddCheckbox("自主遛弯 & 趴边偷看", ctrl.strollEnabled)
-	ctrl.strollItem = strollItem
-	strollItem.OnClick(func(_ *application.Context) {
-		ctrl.mu.Lock()
-		ctrl.strollEnabled = strollItem.Checked()
-		ctrl.savePrefsLocked()
-		en := ctrl.strollEnabled
-		snap := ctrl.prefsSnapshotLocked()
-		ctrl.mu.Unlock()
-		if !en {
-			ctrl.returnHome(false)
-		}
-		ctrl.pushUI("prefs", snap)
-	})
-
-	ghostItem := menu.AddCheckbox("完全鼠标穿透", ctrl.ghostMode)
-	ghostItem.OnClick(func(_ *application.Context) {
-		ctrl.mu.Lock()
-		ctrl.ghostMode = ghostItem.Checked()
-		ctrl.mu.Unlock()
-	})
-
-	pinItem := menu.AddCheckbox("始终置顶", ctrl.pinned)
-	ctrl.pinItem = pinItem
-	pinItem.OnClick(func(_ *application.Context) {
-		ctrl.mu.Lock()
-		ctrl.pinned = pinItem.Checked()
-		ctrl.savePrefsLocked()
-		pinned := ctrl.pinned
-		snap := ctrl.prefsSnapshotLocked()
-		ctrl.mu.Unlock()
-		win.SetAlwaysOnTop(pinned)
-		ctrl.pushUI("prefs", snap)
-	})
-
-	menu.AddSeparator()
-	playSub := menu.AddSubmenu("互动玩法")
-	playSub.Add("沿桌面逛一逛").OnClick(func(_ *application.Context) { go ctrl.triggerBehavior("stroll", true) })
-	playSub.Add("趴在活动窗口顶上").OnClick(func(_ *application.Context) { go ctrl.triggerBehavior("peek_window_top", true) })
-	playSub.Add("趴在任务栏底边").OnClick(func(_ *application.Context) { go ctrl.triggerBehavior("peek_bottom", true) })
-	playSub.Add("去屏幕右边偷看").OnClick(func(_ *application.Context) { go ctrl.triggerBehavior("peek_right", true) })
-	playSub.Add("去屏幕左边偷看").OnClick(func(_ *application.Context) { go ctrl.triggerBehavior("peek_left", true) })
-
-	sizeSub := menu.AddSubmenu("体型大小")
-	sizeSub.Add("小巧 (190×340)").OnClick(func(_ *application.Context) { ctrl.setSizePreset(190, 340) })
-	sizeSub.Add("标准 (240×430)").OnClick(func(_ *application.Context) { ctrl.setSizePreset(240, 430) })
-	sizeSub.Add("较大 (300×535)").OnClick(func(_ *application.Context) { ctrl.setSizePreset(300, 535) })
-
-	testSub := menu.AddSubmenu("状态动作预览")
-	for _, item := range []struct{ label, st string }{
-		{"待机 (Idle)", "idle"},
-		{"巴洛克宫廷椅施法 (Working)", "working"},
-		{"疑问气泡 (Asking)", "asking"},
-		{"收椅微笑 (Done)", "done"},
-		{"低头扶额 (Error)", "error"},
-	} {
-		st := item.st
-		testSub.Add(item.label).OnClick(func(_ *application.Context) {
-			ctrl.sendManualState(st)
-		})
-	}
-
-	menu.AddSeparator()
-	menu.Add("退出桌宠").OnClick(func(_ *application.Context) {
-		ctrl.mu.RLock()
-		atHome := ctrl.behavior == "home"
-		ctrl.mu.RUnlock()
-		if atHome {
-			ctrl.rememberCurrentAsHome()
-		}
-		app.Quit()
-	})
-
-	tray.SetMenu(menu)
-	tray.OnClick(func() {
-		ctrl.mu.Lock()
-		ctrl.visible = !ctrl.visible
-		vis := ctrl.visible
-		ctrl.mu.Unlock()
-		if vis {
-			win.Show()
-		} else {
-			win.Hide()
-		}
-	})
-
-	go ctrl.restoreInitialPosition()
-	go ctrl.startHitTestLoop()
-	go ctrl.startSSEBridge()
-	go ctrl.startBehaviorLoop()
-
-	if err := app.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "iris-pet error: %v\n", err)
+	close(ctrl.stopCh)
+	ctrl.audio.Stop()
+	ctrl.video.Close()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "iris-pet native window error: %v\n", err)
 		os.Exit(1)
 	}
 }

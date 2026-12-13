@@ -35,7 +35,7 @@ try {
   Pop-Location
 }
 
-Write-Host "[2/4] Testing & building iris-pet.exe (Wails v3 frameless transparent pet)..." -ForegroundColor Cyan
+Write-Host "[2/4] Testing & building iris-pet.exe (pure-Go native Win32/MediaFoundation engine)..." -ForegroundColor Cyan
 Push-Location (Join-Path $RepoRoot "src\pet")
 try {
   & $GoExe vet ./...

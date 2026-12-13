@@ -1,169 +1,86 @@
+//go:build windows
+
 package main
 
 import (
-	"bufio"
-	"bytes"
-	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 )
 
-func TestLocalEventServerSSEAndActionToggles(t *testing.T) {
+func TestPrefsPersistenceAndSettings(t *testing.T) {
 	tmpDir := t.TempDir()
-	p := newPetController(tmpDir, tmpDir, "http://127.0.0.1:47921")
-	if err := p.startLocalEventServer(); err != nil {
-		t.Fatalf("startLocalEventServer failed: %v", err)
-	}
+	p := newPetController(tmpDir, tmpDir, "http://127.0.0.1:47921", 1.25)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
+	p.executeAction("toggle_audio", "")
+	p.executeAction("toggle_stroll", "")
+	p.executeAction("toggle_pin", "")
+	p.executeAction("toggle_audio", "")
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.petAPIURL+"/events", nil)
-	if err != nil {
-		t.Fatalf("new request failed: %v", err)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("connect /events failed: %v", err)
-	}
-	defer resp.Body.Close()
-
-	eventsCh := make(chan uiEvent, 16)
-	go func() {
-		sc := bufio.NewScanner(resp.Body)
-		for sc.Scan() {
-			line := sc.Text()
-			if !strings.HasPrefix(line, "data: ") {
-				continue
-			}
-			var ev uiEvent
-			if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev) == nil {
-				eventsCh <- ev
-			}
-		}
-	}()
-
-	// 1. Expect initial 5 snapshot events: prefs, scale, bounds, behavior, state.
-	gotTypes := map[string]bool{}
-	for i := 0; i < 5; i++ {
-		select {
-		case ev := <-eventsCh:
-			gotTypes[ev.Type] = true
-		case <-time.After(1500 * time.Millisecond):
-			t.Fatalf("timed out waiting for initial SSE snapshot #%d (got=%v)", i+1, gotTypes)
-		}
-	}
-	for _, want := range []string{"prefs", "scale", "bounds", "behavior", "state"} {
-		if !gotTypes[want] {
-			t.Fatalf("missing initial SSE event type %q (got=%v)", want, gotTypes)
-		}
-	}
-
-	// 2. Push working -> done -> idle state transitions and confirm live delivery.
-	for idx, st := range []string{"working", "done", "idle"} {
-		p.pushUI("state", sseStateEvent{Seq: uint64(idx + 1), State: st})
-		select {
-		case ev := <-eventsCh:
-			if ev.Type != "state" {
-				t.Fatalf("expected state event, got %q", ev.Type)
-			}
-			m, ok := ev.Data.(map[string]any)
-			if !ok || m["state"] != st {
-				t.Fatalf("expected state %q, got %#v", st, ev.Data)
-			}
-		case <-time.After(1500 * time.Millisecond):
-			t.Fatalf("timed out waiting for state %q over SSE", st)
-		}
-	}
-
-	// 3. Test POST /action toggles for audio, stroll, pin + JSON response + SSE broadcast + disk persistence.
-	tests := []struct {
-		action string
-		field  string
-		want   bool
-	}{
-		{"toggle_audio", "audioEnabled", false},
-		{"toggle_stroll", "strollEnabled", false},
-		{"toggle_pin", "pinned", false},
-		{"toggle_audio", "audioEnabled", true},
-	}
-	for _, tc := range tests {
-		body, _ := json.Marshal(map[string]string{"action": tc.action})
-		postResp, err := http.Post(p.petAPIURL+"/action", "application/json", bytes.NewReader(body))
-		if err != nil {
-			t.Fatalf("POST /action %s failed: %v", tc.action, err)
-		}
-		var out map[string]any
-		if err := json.NewDecoder(postResp.Body).Decode(&out); err != nil {
-			_ = postResp.Body.Close()
-			t.Fatalf("decode /action %s response failed: %v", tc.action, err)
-		}
-		_ = postResp.Body.Close()
-		if got, ok := out[tc.field].(bool); !ok || got != tc.want {
-			t.Fatalf("POST /action %s: field %s = %#v, want %v", tc.action, tc.field, out[tc.field], tc.want)
-		}
-	}
-
-	// Verify prefs persisted cleanly to pet_prefs.json.
-	p2 := newPetController(tmpDir, tmpDir, "http://127.0.0.1:47921")
+	p2 := newPetController(tmpDir, tmpDir, "http://127.0.0.1:47921", 1.25)
 	if !p2.audioEnabled || p2.strollEnabled || p2.pinned {
 		t.Fatalf("persisted prefs mismatch: audio=%v stroll=%v pinned=%v", p2.audioEnabled, p2.strollEnabled, p2.pinned)
 	}
 
-	// 4. Verify /api/bootstrap returns petApiUrl cleanly without lock contention.
-	rr := httptest.NewRecorder()
-	p.assetHandler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/bootstrap", nil))
-	if rr.Code != http.StatusOK {
-		t.Fatalf("GET /api/bootstrap status = %d", rr.Code)
-	}
-	var bootCfg map[string]any
-	if err := json.Unmarshal(rr.Body.Bytes(), &bootCfg); err != nil {
-		t.Fatalf("decode /api/bootstrap failed: %v", err)
-	}
-	if bootCfg["petApiUrl"] != p.petAPIURL {
-		t.Fatalf("bootstrap petApiUrl = %#v, want %q", bootCfg["petApiUrl"], p.petAPIURL)
-	}
-
-	// 5. Verify save_settings persistence + touch_interact 60s postponement.
-	setBody, _ := json.Marshal(map[string]string{
-		"action":        "save_settings",
-		"idleFrequency": "quiet",
-		"selfName":      "Iris",
-		"userName":      "指挥官",
-	})
-	setResp, err := http.Post(p.petAPIURL+"/action", "application/json", bytes.NewReader(setBody))
-	if err != nil {
-		t.Fatalf("POST /action save_settings failed: %v", err)
-	}
-	var setOut map[string]any
-	_ = json.NewDecoder(setResp.Body).Decode(&setOut)
-	_ = setResp.Body.Close()
-	if setOut["idleFrequency"] != "quiet" || setOut["selfName"] != "Iris" || setOut["userName"] != "指挥官" {
-		t.Fatalf("save_settings mismatch: %#v", setOut)
-	}
-	p3 := newPetController(tmpDir, tmpDir, "http://127.0.0.1:47921")
+	p.saveSettings("quiet", "Iris", "指挥官")
+	p3 := newPetController(tmpDir, tmpDir, "http://127.0.0.1:47921", 1.25)
 	if p3.idleFrequency != "quiet" || p3.selfName != "Iris" || p3.userName != "指挥官" {
 		t.Fatalf("persisted settings mismatch: freq=%q self=%q user=%q", p3.idleFrequency, p3.selfName, p3.userName)
+	}
+
+	gotLine := p3.formatDialogue("%Self%不是在偷看，%User%别误会。")
+	if gotLine != "Iris不是在偷看，指挥官别误会。" {
+		t.Fatalf("formatDialogue = %q", gotLine)
 	}
 
 	p.mu.Lock()
 	p.nextAutoAt = time.Now().Add(5 * time.Second)
 	p.mu.Unlock()
-	touchBody, _ := json.Marshal(map[string]string{"action": "touch_interact"})
-	touchResp, err := http.Post(p.petAPIURL+"/action", "application/json", bytes.NewReader(touchBody))
-	if err != nil {
-		t.Fatalf("POST /action touch_interact failed: %v", err)
-	}
-	_ = touchResp.Body.Close()
+	p.postponeAutoInteraction(60 * time.Second)
 	p.mu.RLock()
 	rem := time.Until(p.nextAutoAt)
 	p.mu.RUnlock()
 	if rem < 58*time.Second {
-		t.Fatalf("touch_interact did not postpone nextAutoAt >= 60s (rem=%v)", rem)
+		t.Fatalf("postponeAutoInteraction did not push nextAutoAt >= 60s (rem=%v)", rem)
+	}
+}
+
+func TestDetectTouchZone6Zones(t *testing.T) {
+	w, h := 300, 538
+	toXY := func(u, v float64) (int, int) {
+		canvasTop := float64(h) * 0.08
+		canvasH := float64(h) - canvasTop
+		return int(u * float64(w)), int(canvasTop + v*canvasH)
+	}
+
+	cases := []struct {
+		name string
+		u, v float64
+		want string
+	}{
+		{"left_ear", 0.35, 0.13, "ears_flower"},
+		{"right_ear_iris", 0.59, 0.14, "ears_flower"},
+		{"headpat_crown", 0.48, 0.22, "headpat"},
+		{"chest_bodice", 0.48, 0.36, "chest"},
+		{"fluffy_tail", 0.72, 0.70, "tail"},
+		{"left_hand_sleeve", 0.25, 0.45, "hands"},
+		{"right_thigh_garter", 0.45, 0.75, "legs"},
+	}
+	for _, tc := range cases {
+		x, y := toXY(tc.u, tc.v)
+		got := detectTouchZone(x, y, w, h, 1.0, false, "home")
+		if got != tc.want {
+			t.Fatalf("%s (%.2f,%.2f): got zone %q, want %q", tc.name, tc.u, tc.v, got, tc.want)
+		}
+	}
+	if z := detectTouchZone(150, 200, w, h, 0.7, false, "peek_window_top"); z != "peek_top" {
+		t.Fatalf("peek_window_top zone = %q", z)
+	}
+	if z := detectTouchZone(150, 200, w, h, 1.0, true, "peek_left"); !strings.HasPrefix(z, "peek_side") {
+		t.Fatalf("peek_left zone = %q", z)
 	}
 }
 
@@ -171,7 +88,6 @@ func TestComputeWindowTopPlacementAdaptiveScale(t *testing.T) {
 	wa := winRect{Left: 0, Top: 0, Right: 3840, Bottom: 2100}
 	physW, physH := 375, 669
 
-	// Case 1: Generous headroom -> full scale 1.0, ledge glued to fgRC.Top (450).
 	_, ty1, sc1 := computeWindowTopPlacement(winRect{Left: 400, Top: 450, Right: 2400, Bottom: 1600}, wa, physW, physH, 0.62)
 	if sc1 != 1.0 {
 		t.Fatalf("generous headroom scale = %.3f, want 1.0", sc1)
@@ -181,7 +97,6 @@ func TestComputeWindowTopPlacementAdaptiveScale(t *testing.T) {
 		t.Fatalf("generous headroom ledgeY = %d, want 450", ledgeY1)
 	}
 
-	// Case 2: Mid headroom (120px) -> shrinks proportionally (~0.62), ledge still glued to 120.
 	_, ty2, sc2 := computeWindowTopPlacement(winRect{Left: 400, Top: 120, Right: 2400, Bottom: 1600}, wa, physW, physH, 0.62)
 	if sc2 < 0.56 || sc2 > 0.68 {
 		t.Fatalf("mid headroom scale = %.3f, want ~0.62", sc2)
@@ -191,7 +106,6 @@ func TestComputeWindowTopPlacementAdaptiveScale(t *testing.T) {
 		t.Fatalf("mid headroom ledgeY = %d, want 120", ledgeY2)
 	}
 
-	// Case 3: Tight headroom (49px, e.g. Antigravity near top) -> clamps smoothly to minScale 0.42, ears stay on-screen.
 	_, ty3, sc3 := computeWindowTopPlacement(winRect{Left: 277, Top: 49, Right: 3840, Bottom: 1639}, wa, physW, physH, 0.62)
 	if sc3 != 0.42 {
 		t.Fatalf("tight headroom scale = %.3f, want 0.42", sc3)
@@ -204,14 +118,120 @@ func TestComputeWindowTopPlacementAdaptiveScale(t *testing.T) {
 
 func TestComputeSafeInsets(t *testing.T) {
 	wa := winRect{Left: 0, Top: 0, Right: 3840, Bottom: 2100}
-	// peek_left sits at Left=-24 -> Left inset should be ~24/375 = 0.064, others 0.
 	insL := computeSafeInsets(winRect{Left: -24, Top: 800, Right: 351, Bottom: 1469}, wa)
 	if insL.Left < 0.06 || insL.Left > 0.07 || insL.Right != 0 || insL.Top != 0 || insL.Bottom != 0 {
 		t.Fatalf("peek_left safeInsets unexpected: %+v", insL)
 	}
-	// peek_right sits at Right=3864 -> Right inset should be ~24/375 = 0.064.
 	insR := computeSafeInsets(winRect{Left: 3489, Top: 800, Right: 3864, Bottom: 1469}, wa)
 	if insR.Right < 0.06 || insR.Right > 0.07 || insR.Left != 0 {
 		t.Fatalf("peek_right safeInsets unexpected: %+v", insR)
+	}
+}
+
+func TestWin32ClickTriggersL2DAndContextMenu(t *testing.T) {
+	repoRoot := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(repoRoot, "assets", "video", "green_touch_headpat.mp4")); err != nil {
+		t.Skip("video assets not found")
+	}
+	tmpDir := t.TempDir()
+	p := newPetController(repoRoot, tmpDir, "http://127.0.0.1:47921", 1.25)
+	defer p.video.Close()
+
+	pw, ph := p.physicalWindowSize()
+	canvasTop := float64(ph) * 0.08
+	canvasH := float64(ph) - canvasTop
+
+	// 1. Simulate Win32 WM_LBUTTONDOWN -> WM_LBUTTONUP (onMouseUp BEFORE ReleaseCapture's WM_CAPTURECHANGED).
+	headX := int(0.48 * float64(pw))
+	headY := int(canvasTop + 0.22*canvasH)
+	p.onMouseDown(headX, headY)
+	p.onMouseUp(headX, headY)
+	p.onMouseCaptureLost()
+
+	// Wait briefly for async handleTouchPoke goroutine to start clip and display chat bubble.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		p.mu.RLock()
+		vis := p.bubble.Visible
+		mode := p.bubble.Mode
+		p.mu.RUnlock()
+		if vis && mode == "chat" && p.video.CurrentClipKey() == "green_touch_headpat" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	p.mu.RLock()
+	vis, mode, body := p.bubble.Visible, p.bubble.Mode, p.bubble.Body
+	p.mu.RUnlock()
+	if !vis || mode != "chat" || body == "" {
+		t.Fatalf("headpat click did not open chat bubble: vis=%v mode=%q body=%q", vis, mode, body)
+	}
+	if got := p.video.CurrentClipKey(); got != "green_touch_headpat" {
+		t.Fatalf("headpat click clip = %q, want green_touch_headpat", got)
+	}
+
+	// 2. Simulate right-click -> render menu -> click toggle_audio item.
+	p.onRightClick(pw/2, ph/2)
+	buf := make([]byte, pw*ph*4)
+	p.mu.RLock()
+	in := UIOverlayInput{WinW: pw, WinH: ph, DPIScale: 1.25, Behavior: p.behavior, State: p.currentState, CurScale: 1.0, Menu: p.menu}
+	p.mu.RUnlock()
+	hits := RenderUIOverlay(buf, in)
+	p.mu.Lock()
+	p.hitRects = hits
+	beforeAudio := p.audioEnabled
+	p.mu.Unlock()
+
+	var audioRect uiHitRect
+	for _, h := range hits {
+		if h.ID == "m_audio" {
+			audioRect = h
+			break
+		}
+	}
+	if audioRect.W == 0 {
+		t.Fatalf("m_audio hit rect missing from context menu")
+	}
+	p.onMouseDown(audioRect.X+audioRect.W/2, audioRect.Y+audioRect.H/2)
+	p.onMouseUp(audioRect.X+audioRect.W/2, audioRect.Y+audioRect.H/2)
+	p.mu.RLock()
+	afterAudio := p.audioEnabled
+	p.mu.RUnlock()
+	if afterAudio == beforeAudio {
+		t.Fatalf("clicking m_audio did not toggle audioEnabled (remained %v)", afterAudio)
+	}
+}
+
+func TestAudioPlayerWAVPlayback(t *testing.T) {
+	audioDir := filepath.Join("..", "..", "assets", "audio")
+	entries, err := os.ReadDir(audioDir)
+	if err != nil {
+		t.Skip("audio assets not found")
+	}
+	count := 0
+	for _, e := range entries {
+		if !strings.HasSuffix(strings.ToLower(e.Name()), ".wav") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(audioDir, e.Name()))
+		if err != nil {
+			t.Fatalf("read %s: %v", e.Name(), err)
+		}
+		scaled, dur := scaleWAV16(raw, 0.8)
+		if len(scaled) != len(raw) || dur < 100*time.Millisecond {
+			t.Fatalf("invalid WAV %s: len=%d dur=%v", e.Name(), len(scaled), dur)
+		}
+		if count == 0 {
+			// Prove PlaySoundW accepts our scaled in-memory PCM WAV on Windows, then stop immediately.
+			ret, _, _ := procPlaySoundW.Call(uintptr(unsafe.Pointer(&scaled[0])), 0, sndMemory|sndAsync|sndNoDefault)
+			procPlaySoundW.Call(0, 0, 0)
+			if ret == 0 {
+				t.Fatalf("winmm PlaySoundW returned FALSE for %s", e.Name())
+			}
+		}
+		count++
+	}
+	if count < 7 {
+		t.Fatalf("expected >=7 WAV cues, found %d", count)
 	}
 }

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -29,9 +30,48 @@ const (
 	petNativeWindowClassStr = "IrisNativeDesktopPetClass"
 )
 
+// petLaunchConfig persists the active plugin paths and loopback server origin under
+// %LOCALAPPDATA%\GeminiIris\launch.json so iris-pet.exe can be spawned with zero CLI arguments
+// via Windows Explorer delegation (completely outside Antigravity's MCP Job Object).
+type petLaunchConfig struct {
+	PluginRoot   string `json:"pluginRoot"`
+	DataDir      string `json:"dataDir"`
+	CompanionURL string `json:"companionUrl"`
+}
+
+func petLaunchConfigPath() string {
+	base := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
+	if base == "" {
+		base, _ = os.UserCacheDir()
+	}
+	if base == "" {
+		return ""
+	}
+	return filepath.Join(base, "GeminiIris", "launch.json")
+}
+
+func writePetLaunchConfig(dst string, cfg petLaunchConfig) error {
+	if dst == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
 // PetWindow launches and tracks the standalone native Win32 desktop pet binary (bin/iris-pet.exe),
-// detached from the MCP server's Job Object so Antigravity plugin reloads never terminate the pet.
-// PetWindow 负责拉起独立纯 Go 原生透明桌宠进程（bin/iris-pet.exe），并脱离父进程 Job Object 避免 MCP 热重载误杀桌宠。
+// delegated through Windows Explorer so the pet lives under desktop explorer.exe completely
+// outside the MCP server's Job Object and survives every plugin hot-reload.
+// PetWindow 通过 Windows Explorer 桌面壳托管拉起独立的 bin/iris-pet.exe，使其彻底脱离 MCP 进程组，热重载插件时永不掉线。
 type PetWindow struct {
 	mu         sync.Mutex
 	pluginRoot string
@@ -79,19 +119,48 @@ func (p *PetWindow) Open(origin string) error {
 		return nil
 	}
 
-	petExe := filepath.Join(p.pluginRoot, "bin", "iris-pet.exe")
+	petExe := filepath.Clean(filepath.Join(p.pluginRoot, "bin", "iris-pet.exe"))
 	if _, err := os.Stat(petExe); err != nil {
 		return fmt.Errorf("iris-pet.exe not found at %s: %w", petExe, err)
 	}
 
+	_ = writePetLaunchConfig(petLaunchConfigPath(), petLaunchConfig{
+		PluginRoot:   filepath.Clean(p.pluginRoot),
+		DataDir:      filepath.Clean(p.dataDir),
+		CompanionURL: origin,
+	})
+
+	// Primary: delegate launch to the persistent Windows desktop explorer.exe shell.
+	// Unlike ShellExecuteW("open", exe) which runs CreateProcessW in-process and inherits
+	// Antigravity's KILL_ON_JOB_CLOSE Job Object, invoking `explorer.exe <exe>` forwards via
+	// Shell IPC to desktop explorer.exe, spawning iris-pet.exe completely outside the MCP Job!
+	expCmd := exec.Command("explorer.exe", petExe)
+	expCmd.Dir = p.pluginRoot
+	expCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if err := expCmd.Start(); err == nil {
+		go func() {
+			_ = expCmd.Wait()
+		}()
+		return nil
+	}
+
+	// Fallback 1: exec.Command with CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP.
 	args := []string{
 		"--plugin_root=" + p.pluginRoot,
 		"--data_dir=" + p.dataDir,
 		"--companion_url=" + origin,
 	}
+	cmd := exec.Command(petExe, args...)
+	cmd.Dir = p.pluginRoot
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: createBreakawayFromJob | createNewProcessGroup,
+	}
+	if err := cmd.Start(); err == nil {
+		_ = cmd.Process.Release()
+		return nil
+	}
 
-	// Primary: ShellExecuteW launches iris-pet.exe via the Windows Shell cleanly detached from any
-	// parent MCP Job Object (KILL_ON_JOB_CLOSE).
+	// Fallback 2: ShellExecuteW.
 	quoted := make([]string, len(args))
 	for i, a := range args {
 		quoted[i] = quoteWinArg(a)
@@ -112,17 +181,7 @@ func (p *PetWindow) Open(origin string) error {
 		return nil
 	}
 
-	// Fallback: exec.Command with CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP.
-	cmd := exec.Command(petExe, args...)
-	cmd.Dir = p.pluginRoot
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: createBreakawayFromJob | createNewProcessGroup,
-	}
-	if err := cmd.Start(); err == nil {
-		_ = cmd.Process.Release()
-		return nil
-	}
-
+	// Fallback 3: direct launch.
 	cmd2 := exec.Command(petExe, args...)
 	cmd2.Dir = p.pluginRoot
 	cmd2.SysProcAttr = &syscall.SysProcAttr{

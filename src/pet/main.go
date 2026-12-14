@@ -2719,6 +2719,36 @@ func clampInt(v, lo, hi int) int {
 	return v
 }
 
+type petLaunchHandoff struct {
+	PluginRoot   string `json:"pluginRoot"`
+	DataDir      string `json:"dataDir"`
+	CompanionURL string `json:"companionUrl"`
+}
+
+func loadPetLaunchHandoff() petLaunchHandoff {
+	base := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
+	if base == "" {
+		base, _ = os.UserCacheDir()
+	}
+	if base == "" {
+		return petLaunchHandoff{}
+	}
+	raw, err := os.ReadFile(filepath.Join(base, "GeminiIris", "launch.json"))
+	if err != nil {
+		return petLaunchHandoff{}
+	}
+	var h petLaunchHandoff
+	if json.Unmarshal(raw, &h) != nil {
+		return petLaunchHandoff{}
+	}
+	return h
+}
+
+func isLoopbackOrigin(u string) bool {
+	lu := strings.ToLower(strings.TrimSpace(u))
+	return strings.HasPrefix(lu, "http://127.0.0.1:") || strings.HasPrefix(lu, "http://localhost:")
+}
+
 func main() {
 	var (
 		pluginRoot   string
@@ -2727,7 +2757,7 @@ func main() {
 	)
 	flag.StringVar(&pluginRoot, "plugin_root", os.Getenv("PLUGIN_ROOT"), "iris-companion plugin root")
 	flag.StringVar(&dataDir, "data_dir", os.Getenv("PLUGIN_DATA"), "iris-companion persistent data dir")
-	flag.StringVar(&companionURL, "companion_url", "http://127.0.0.1:47921", "companion loopback base URL")
+	flag.StringVar(&companionURL, "companion_url", "", "companion loopback base URL")
 	flag.Parse()
 
 	if pluginRoot == "" {
@@ -2735,9 +2765,21 @@ func main() {
 			pluginRoot = filepath.Dir(filepath.Dir(exe))
 		}
 	}
+	if dataDir == "" || companionURL == "" {
+		handoff := loadPetLaunchHandoff()
+		if dataDir == "" && strings.TrimSpace(handoff.DataDir) != "" {
+			dataDir = filepath.Clean(handoff.DataDir)
+		}
+		if companionURL == "" && isLoopbackOrigin(handoff.CompanionURL) {
+			companionURL = strings.TrimSpace(handoff.CompanionURL)
+		}
+	}
 	if dataDir == "" {
 		home, _ := os.UserHomeDir()
 		dataDir = filepath.Join(home, ".gemini", "antigravity", "plugin_data", "iris-companion")
+	}
+	if companionURL == "" {
+		companionURL = "http://127.0.0.1:47921"
 	}
 
 	dpiScale := enablePerMonitorDPIv2()

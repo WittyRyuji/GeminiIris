@@ -537,10 +537,13 @@ func RenderUIOverlay(dst []byte, in UIOverlayInput) []uiHitRect {
 
 		anchorXFrac := float32(0.50)
 		headTopFrac := float32(0.164)
+		offsetX := px(54)
 		switch in.Behavior {
 		case "peek_window_top":
+			cs := float32(math.Max(0.42, math.Min(1.0, in.CurScale)))
 			anchorXFrac = 0.50
-			headTopFrac = 0.14
+			headTopFrac = 0.404 - 0.288*cs
+			offsetX = px(48) * cs
 		case "peek_bottom":
 			anchorXFrac = 0.50
 			headTopFrac = 0.627
@@ -558,7 +561,7 @@ func RenderUIOverlay(dst []byte, in UIOverlayInput) []uiHitRect {
 
 		tailOnRight := in.Behavior == "peek_right"
 		emoteMargin := px(24)
-		cx := anchorXFrac*W + px(54)
+		cx := anchorXFrac*W + offsetX
 		if tailOnRight {
 			cx = anchorXFrac*W - px(58)
 		}

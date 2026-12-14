@@ -55,15 +55,16 @@ type StateEvent struct {
 }
 
 type sessionEntry struct {
-	id        string
-	title     string
-	state     CompanionState
-	unread    bool
-	detail    string
-	question  string
-	options   []string
-	updatedAt int64
-	resolving bool
+	id          string
+	title       string
+	state       CompanionState // live execution state
+	unread      bool
+	unreadState CompanionState // orthogonal badge state ("error" | "asking" | "done"); only cleared on read/new user turn
+	detail      string
+	question    string
+	options     []string
+	updatedAt   int64
+	resolving   bool
 }
 
 // UserPrefs stores companion playback preferences persisted in PLUGIN_DATA.
@@ -282,6 +283,9 @@ func (h *CompanionHub) reconcileActiveSessionsOnce(grace time.Duration) {
 		} else {
 			s.state = StateDone
 			s.unread = true
+			if sessionStatePriority(StateDone) >= sessionStatePriority(s.unreadState) {
+				s.unreadState = StateDone
+			}
 			s.detail = "本轮已完成"
 			s.updatedAt = time.Now().UnixMilli()
 		}
@@ -585,7 +589,11 @@ func (h *CompanionHub) unreadSnapshotLocked() []SessionNotice {
 		if !s.unread {
 			continue
 		}
-		if s.state != StateAsking && s.state != StateError && s.state != StateDone {
+		badgeSt := s.unreadState
+		if badgeSt == "" {
+			badgeSt = s.state
+		}
+		if badgeSt != StateAsking && badgeSt != StateError && badgeSt != StateDone {
 			continue
 		}
 		title := strings.TrimSpace(s.title)
@@ -595,7 +603,7 @@ func (h *CompanionHub) unreadSnapshotLocked() []SessionNotice {
 		out = append(out, SessionNotice{
 			ConversationID: s.id,
 			Title:          title,
-			State:          s.state,
+			State:          badgeSt,
 			Detail:         s.detail,
 			Question:       s.question,
 			Options:        append([]string(nil), s.options...),
@@ -618,7 +626,11 @@ func (h *CompanionHub) unreadSnapshotLocked() []SessionNotice {
 func (h *CompanionHub) firstUnreadByStateLocked(want CompanionState) *sessionEntry {
 	var best *sessionEntry
 	for _, s := range h.sessions {
-		if !s.unread || s.state != want {
+		badgeSt := s.unreadState
+		if badgeSt == "" {
+			badgeSt = s.state
+		}
+		if !s.unread || badgeSt != want {
 			continue
 		}
 		if best == nil || s.updatedAt > best.updatedAt {
@@ -660,8 +672,9 @@ func (h *CompanionHub) publishFull(state CompanionState, reason, toolName, detai
 		h.doneTimer.Stop()
 		h.doneTimer = nil
 	}
-	if convID == "" && (state == StateWorking || state == StateIdle || state == StateDone || state == StateAsking || state == StateError) {
-		h.cancelPendingDoneLocked("")
+	// Never cancel other conversations' pending Done debounce timers here!
+	if convID != "" && state == StateWorking {
+		h.cancelPendingDoneLocked(convID)
 	}
 	ev := StateEvent{
 		Seq:            h.current.Seq + 1,
@@ -736,12 +749,14 @@ func (h *CompanionHub) MarkRead(convID string) StateEvent {
 	if id == "" {
 		for _, s := range h.sessions {
 			s.unread = false
+			s.unreadState = ""
 			if s.state == StateAsking || s.state == StateError || s.state == StateDone {
 				s.state = StateIdle
 			}
 		}
 	} else if s, ok := h.sessions[id]; ok {
 		s.unread = false
+		s.unreadState = ""
 		if s.state == StateAsking || s.state == StateError || s.state == StateDone {
 			s.state = StateIdle
 		}
@@ -1067,7 +1082,12 @@ func (h *CompanionHub) ApplyHook(eventName string, payload HookPayload) (StateEv
 		h.refreshSessionTitleLocked(s, payload)
 		wasUnread := s.unread
 		s.state = StateWorking
-		s.unread = false // Auto-read when user sends a follow-up prompt or resumes this conversation!
+		// Only auto-clear THIS conversation's unread badge when the user starts a fresh top-level turn
+		// (PreInvocation, not subagent wakeups or background_running); NEVER touch other conversations' badges!
+		if !isSubagent && reason == "thinking" {
+			s.unread = false
+			s.unreadState = ""
+		}
 		s.detail = detail
 		s.question = ""
 		s.options = nil
@@ -1081,18 +1101,18 @@ func (h *CompanionHub) ApplyHook(eventName string, payload HookPayload) (StateEv
 		cur := h.current
 		h.mu.Unlock()
 		if otherErr != nil {
-			if wasUnread {
+			if wasUnread && !s.unread {
 				return h.publishFull(StateError, "session_active_bg", "", otherErr.detail, "", nil, otherErr.id), true
 			}
 			return cur, false
 		}
 		if otherAsk != nil {
-			if wasUnread {
+			if wasUnread && !s.unread {
 				return h.publishFull(StateAsking, "session_active_bg", "", otherAsk.detail, otherAsk.question, otherAsk.options, otherAsk.id), true
 			}
 			return cur, false
 		}
-		if alreadyWorking && !wasUnread {
+		if alreadyWorking && !(wasUnread && !s.unread) {
 			return cur, false
 		}
 		return h.publishFull(StateWorking, reason, toolName, detail, "", nil, convKey), true
@@ -1106,6 +1126,7 @@ func (h *CompanionHub) ApplyHook(eventName string, payload HookPayload) (StateEv
 		h.refreshSessionTitleLocked(s, payload)
 		s.state = StateAsking
 		s.unread = true
+		s.unreadState = StateAsking
 		s.detail = detail
 		s.question = q
 		s.options = append([]string(nil), opts...)
@@ -1128,6 +1149,7 @@ func (h *CompanionHub) ApplyHook(eventName string, payload HookPayload) (StateEv
 		h.refreshSessionTitleLocked(s, payload)
 		s.state = StateError
 		s.unread = true
+		s.unreadState = StateError
 		s.detail = detail
 		s.updatedAt = time.Now().UnixMilli()
 		h.mu.Unlock()
@@ -1139,7 +1161,11 @@ func (h *CompanionHub) ApplyHook(eventName string, payload HookPayload) (StateEv
 		h.cancelPendingDoneLocked(convKey)
 		s := h.ensureSessionLocked(convKey)
 		s.state = StateIdle
-		s.unread = false
+		// Only clear unread if this conversation explicitly canceled; never touch other conversations!
+		if reason == "user_canceled" {
+			s.unread = false
+			s.unreadState = ""
+		}
 		s.updatedAt = time.Now().UnixMilli()
 		stillActive := len(h.activeConvs) > 0
 		otherErr := h.firstUnreadByStateLocked(StateError)
@@ -1174,6 +1200,7 @@ func (h *CompanionHub) ApplyHook(eventName string, payload HookPayload) (StateEv
 			h.refreshSessionTitleLocked(s, payload)
 			s.state = StateDone
 			s.unread = true
+			s.unreadState = StateDone
 			s.detail = detail
 			s.updatedAt = time.Now().UnixMilli()
 			title := s.title

@@ -427,4 +427,32 @@ func TestOverheadBadgesInboxAndWorkingMicroBubbles(t *testing.T) {
 		t.Fatalf("working thought bubble should not appear while session inbox popover is open")
 	}
 	p.mu.RUnlock()
+
+	// 3. Switching from peek/dock (Done/Idle with unread badge from Conv B) to Working on Conv A
+	//    MUST preserve Conv B's unread badge across peek, returnHome, and working!
+	for _, dock := range []string{"peek_window_top", "peek_right", "peek_bottom"} {
+		p2 := newPetController(tmpDir, tmpDir, "http://127.0.0.1:47921", 1.25)
+		convB := []SessionNotice{{ConversationID: "conv-b", Title: "Code Localization", State: "done", Detail: "本轮已完成"}}
+		p2.handleCompanionEvent(sseStateEvent{Seq: 1, State: "done", Reason: "turn_complete", Unread: convB})
+		p2.handleCompanionEvent(sseStateEvent{Seq: 2, State: "idle", Reason: "done_settled", Unread: convB})
+		p2.setBehavior(dock, false, "curious")
+		// Now Conv A starts Working while Conv B stays unread.
+		p2.handleCompanionEvent(sseStateEvent{Seq: 3, State: "working", Reason: "thinking", ConversationID: "conv-a", ActiveCount: 1, Unread: convB})
+		p2.mu.RLock()
+		gotUnread := len(p2.unreadSessions)
+		behNow := p2.behavior
+		stNow := p2.currentState
+		p2.mu.RUnlock()
+		if gotUnread != 1 || p2.unreadSessions[0].ConversationID != "conv-b" {
+			t.Fatalf("dock=%s -> working dropped other session unread badge! got=%+v", dock, p2.unreadSessions)
+		}
+		buf := make([]byte, winW*winH*4)
+		hits := RenderUIOverlay(buf, UIOverlayInput{
+			WinW: winW, WinH: winH, DPIScale: 1.25, Behavior: behNow, State: stNow, CurScale: 0.65,
+			Unread: p2.unreadSessions, TimeSec: 0.5,
+		})
+		if len(hits) != 1 || hits[0].Kind != "badge_toggle" {
+			t.Fatalf("dock=%s -> working failed to render overhead badge_toggle hit rect: %+v", dock, hits)
+		}
+	}
 }

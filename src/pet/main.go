@@ -2454,7 +2454,11 @@ func (p *PetController) handleCompanionEvent(ev sseStateEvent) {
 		zhKey, deKey := p.audio.HandleState(st, vol, playGerman)
 		p.showStateBubble(ev, playGerman, zhKey, deKey)
 	}
-	p.applyAnimGraph()
+	// When already docked/peeking, returnHome() -> teleportTo() -> setBehavior("home") invokes
+	// applyAnimGraph() cleanly upon landing, avoiding a mid-perch video morph before warping!
+	if beh == "home" || st == "idle" {
+		p.applyAnimGraph()
+	}
 }
 
 func (p *PetController) markSessionRead(convID string) {
@@ -2575,7 +2579,7 @@ func (p *PetController) startRenderLoop() {
 				math.Abs(ins.Top-p.lastInsets.Top) >= 0.004 ||
 				math.Abs(ins.Bottom-p.lastInsets.Bottom) >= 0.004 {
 				p.lastInsets = ins
-				if p.bubble.Visible || p.menu.Open {
+				if p.bubble.Visible || p.menu.Open || len(p.unreadSessions) > 0 {
 					p.uiDirty = true
 				}
 			}

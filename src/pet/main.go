@@ -55,6 +55,7 @@ type petPrefs struct {
 	Width         int    `json:"width"`
 	Height        int    `json:"height"`
 	AudioEnabled  bool   `json:"audioEnabled"`
+	AudioVolume   *int   `json:"audioVolume,omitempty"` // 0..100; nil falls back to AudioEnabled (85 or 0)
 	StrollEnabled bool   `json:"strollEnabled"`
 	Pinned        bool   `json:"pinned"`
 	IdleFrequency string `json:"idleFrequency,omitempty"` // "quiet" | "relaxed" | "normal" | "lively"
@@ -146,9 +147,11 @@ type PetController struct {
 	dpiScale      float64
 	pinned        bool
 	ghostMode     bool
-	strollEnabled bool
-	audioEnabled  bool
-	visible       bool
+	strollEnabled  bool
+	audioEnabled   bool
+	audioVolume    int // 0..100
+	lastNonZeroVol int // remembered volume for 1-click mute/unmute
+	visible        bool
 	idleFrequency string
 	selfName      string
 	userName      string
@@ -198,11 +201,13 @@ type PetController struct {
 	reactionExitTimer *time.Timer
 
 	// Native mouse drag / click state (owned on Win32 UI thread + protected by mu for dragging flag).
-	dragging         bool
-	ptrDown          bool
-	ptrHandledUI     bool
-	ptrDragActive    bool
-	ptrDownClientX   int
+	dragging          bool
+	ptrDown           bool
+	ptrHandledUI      bool
+	ptrDragActive     bool
+	draggingVolSlider bool
+	volSliderRect     uiHitRect
+	ptrDownClientX    int
 	ptrDownClientY   int
 	ptrDownAt        time.Time
 	dragOffX         int32
@@ -229,10 +234,12 @@ func newPetController(pluginRoot, dataDir, companionURL string, dpiScale float64
 		width:         240,
 		height:        430,
 		dpiScale:      dpiScale,
-		pinned:        true,
-		strollEnabled: true,
-		audioEnabled:  true,
-		visible:       true,
+		pinned:         true,
+		strollEnabled:  true,
+		audioEnabled:   true,
+		audioVolume:    85,
+		lastNonZeroVol: 85,
+		visible:        true,
 		serverState:   "idle",
 		currentState:  "idle",
 		currentPose:   "idle",
@@ -297,7 +304,22 @@ func (p *PetController) loadPrefs() {
 	p.hasHome = pr.HasHome
 	p.homeX = pr.HomeX
 	p.homeY = pr.HomeY
-	p.audioEnabled = pr.AudioEnabled
+	if pr.AudioVolume != nil {
+		v := clampInt(*pr.AudioVolume, 0, 100)
+		p.audioVolume = v
+		p.audioEnabled = v > 0
+		if v > 0 {
+			p.lastNonZeroVol = v
+		}
+	} else {
+		p.audioEnabled = pr.AudioEnabled
+		if pr.AudioEnabled {
+			p.audioVolume = 85
+			p.lastNonZeroVol = 85
+		} else {
+			p.audioVolume = 0
+		}
+	}
 	p.strollEnabled = pr.StrollEnabled
 	p.pinned = pr.Pinned
 	if isValidIdleFrequency(pr.IdleFrequency) {
@@ -316,13 +338,15 @@ func (p *PetController) savePrefsLocked() {
 		return
 	}
 	_ = os.MkdirAll(p.dataDir, 0o700)
+	vol := p.audioVolume
 	pr := petPrefs{
 		HasHome:       p.hasHome,
 		HomeX:         p.homeX,
 		HomeY:         p.homeY,
 		Width:         p.width,
 		Height:        p.height,
-		AudioEnabled:  p.audioEnabled,
+		AudioEnabled:  vol > 0,
+		AudioVolume:   &vol,
 		StrollEnabled: p.strollEnabled,
 		Pinned:        p.pinned,
 		IdleFrequency: p.idleFrequency,
@@ -485,11 +509,39 @@ func (p *PetController) formatDialogue(tpl string) string {
 	return strings.ReplaceAll(s, "%User%", userLabel)
 }
 
-func (p *PetController) saveSettings(freq, selfName, userName string) {
+func (p *PetController) setAudioVolume(vol int, persist bool) {
+	vol = clampInt(vol, 0, 100)
+	p.mu.Lock()
+	p.audioVolume = vol
+	p.audioEnabled = vol > 0
+	if vol > 0 {
+		p.lastNonZeroVol = vol
+	}
+	p.menu.AudioVolume = vol
+	p.menu.AudioEnabled = vol > 0
+	if persist {
+		p.savePrefsLocked()
+	}
+	p.uiDirty = true
+	p.mu.Unlock()
+	if vol == 0 {
+		p.audio.Stop()
+	}
+}
+
+func (p *PetController) saveSettings(freq string, volume int, selfName, userName string) {
 	p.mu.Lock()
 	if isValidIdleFrequency(freq) {
 		p.idleFrequency = freq
 	}
+	volume = clampInt(volume, 0, 100)
+	p.audioVolume = volume
+	p.audioEnabled = volume > 0
+	if volume > 0 {
+		p.lastNonZeroVol = volume
+	}
+	p.menu.AudioVolume = volume
+	p.menu.AudioEnabled = volume > 0
 	if s := strings.TrimSpace(selfName); s != "" {
 		rs := []rune(s)
 		if len(rs) > 16 {
@@ -508,6 +560,9 @@ func (p *PetController) saveSettings(freq, selfName, userName string) {
 	p.savePrefsLocked()
 	p.uiDirty = true
 	p.mu.Unlock()
+	if volume == 0 {
+		p.audio.Stop()
+	}
 }
 
 func (p *PetController) openSettingsUI() {
@@ -518,12 +573,12 @@ func (p *PetController) openSettingsUI() {
 	p.menu.Open = false
 	p.hoverID = ""
 	p.uiDirty = true
-	freq, selfN, userN, sc := p.idleFrequency, p.selfName, p.userName, p.dpiScale
+	freq, vol, selfN, userN, sc := p.idleFrequency, p.audioVolume, p.selfName, p.userName, p.dpiScale
 	p.mu.Unlock()
 
 	p.win.RunOnUI(func() {
-		openSettingsDialog(p.win.HWND(), sc, freq, selfN, userN, func(nf, ns, nu string) {
-			p.saveSettings(nf, ns, nu)
+		openSettingsDialog(p.win.HWND(), sc, freq, vol, selfN, userN, func(nf string, nv int, ns, nu string) {
+			p.saveSettings(nf, nv, ns, nu)
 		})
 	})
 }
@@ -580,9 +635,19 @@ func (p *PetController) executeAction(action, value string) {
 	switch action {
 	case "toggle_audio":
 		p.mu.Lock()
-		p.audioEnabled = !p.audioEnabled
+		if p.audioVolume > 0 {
+			p.lastNonZeroVol = p.audioVolume
+			p.audioVolume = 0
+		} else {
+			if p.lastNonZeroVol <= 0 {
+				p.lastNonZeroVol = 80
+			}
+			p.audioVolume = p.lastNonZeroVol
+		}
+		p.audioEnabled = p.audioVolume > 0
+		p.menu.AudioVolume = p.audioVolume
+		p.menu.AudioEnabled = p.audioEnabled
 		en := p.audioEnabled
-		p.menu.AudioEnabled = en
 		p.savePrefsLocked()
 		p.uiDirty = true
 		p.mu.Unlock()
@@ -756,45 +821,100 @@ func (p *PetController) showNoticeBubble(title, body string, dur time.Duration) 
 	p.mu.Unlock()
 }
 
-func (p *PetController) showStateBubble(ev sseStateEvent) {
-	p.mu.Lock()
-	audioOn := p.audioEnabled
-	p.mu.Unlock()
+var doneTitleByClip = map[string]string{
+	"zh_v2_done":   "做好啦~",
+	"zh_v2_done_2": "嗯，这一步处理完了。",
+	"zh_v2_done_3": "好啦，没出什么岔子。",
+	"zh_v2_done_4": "都跑绿了，可以继续下一步。",
+	"zh_v2_done_5": "整理完毕，比预想的还顺手。",
+	"zh_v2_done_6": "好了，剩下的细节我也顺手收尾了。",
+	"zh_v2_done_7": "嗯哼，全部搞定，辛苦你验收咯。",
+}
 
+var askingTitleByClip = map[string]string{
+	"zh_v2_asking":   "选哪个好呢？",
+	"zh_v2_asking_2": "嗯，选哪个好呢？",
+	"zh_v2_asking_3": "这里有两个方向，你来拍板吧。",
+	"zh_v2_asking_4": "稍微停一下，这件事得听你的意见。",
+}
+
+var errorTitleByClip = map[string]string{
+	"zh_v2_error":   "这里报错咯",
+	"zh_v2_error_2": "稍微有点棘手，刚刚那一步没通过。",
+	"zh_v2_error_3": "糟了，这里冒出来个异常。",
+	"zh_v2_error_4": "失策，刚才的改动触发了报错。",
+}
+
+var doneGermanByClip = map[string]string{
+	"de_done":   "…lob mich doch ein bisschen.",
+	"de_done_2": "…war doch gar nicht so schwer.",
+	"de_done_3": "…verlass dich ruhig auf mich.",
+}
+
+func (p *PetController) pickTitle(clipKey string, byClip map[string]string, fallback []string) string {
+	if t := byClip[clipKey]; t != "" {
+		return t
+	}
+	if len(fallback) == 0 {
+		return ""
+	}
+	p.mu.Lock()
+	t := fallback[p.rng.Intn(len(fallback))]
+	p.mu.Unlock()
+	return t
+}
+
+func (p *PetController) showStateBubble(ev sseStateEvent, showGerman bool, zhKey, deKey string) {
 	switch ev.State {
 	case "done":
+		title := p.pickTitle(zhKey, doneTitleByClip, []string{
+			"做好啦~", "嗯，这一步处理完了。", "好啦，没出什么岔子。",
+			"都跑绿了，可以继续下一步。", "整理完毕，比预想的还顺手。",
+			"好了，剩下的细节我也顺手收尾了。", "嗯哼，全部搞定，辛苦你验收咯。",
+		})
 		body := ev.Detail
 		if body == "" {
 			body = "本轮任务已完成"
 		}
 		sub := ""
-		if audioOn {
-			sub = "…lob mich doch ein bisschen."
+		if showGerman {
+			sub = doneGermanByClip[deKey]
+			if sub == "" {
+				sub = "…lob mich doch ein bisschen."
+			}
 		}
 		p.mu.Lock()
 		p.bubble = BubbleState{
-			Visible: true, Mode: "done", Title: "做好啦~", Body: body, Sub: sub,
+			Visible: true, Mode: "done", Title: title, Body: body, Sub: sub,
 			Expires: time.Now().Add(5600 * time.Millisecond).UnixMilli(),
 		}
 		p.uiDirty = true
 		p.mu.Unlock()
 	case "error":
+		title := p.pickTitle(zhKey, errorTitleByClip, []string{
+			"这里报错咯", "稍微有点棘手，刚刚那一步没通过。",
+			"糟了，这里冒出来个异常。", "失策，刚才的改动触发了报错。",
+		})
 		body := ev.Detail
 		if body == "" {
 			body = "检测到工具或执行异常"
 		}
 		sub := ""
-		if audioOn {
+		if showGerman {
 			sub = "…oh nein, wie peinlich."
 		}
 		p.mu.Lock()
 		p.bubble = BubbleState{
-			Visible: true, Mode: "error", Title: "这里报错咯", Body: body, Sub: sub,
+			Visible: true, Mode: "error", Title: title, Body: body, Sub: sub,
 			Expires: time.Now().Add(9000 * time.Millisecond).UnixMilli(),
 		}
 		p.uiDirty = true
 		p.mu.Unlock()
 	case "asking":
+		title := p.pickTitle(zhKey, askingTitleByClip, []string{
+			"选哪个好呢？", "嗯，选哪个好呢？",
+			"这里有两个方向，你来拍板吧。", "稍微停一下，这件事得听你的意见。",
+		})
 		body := ev.Question
 		if body == "" {
 			body = ev.Detail
@@ -803,13 +923,13 @@ func (p *PetController) showStateBubble(ev sseStateEvent) {
 			body = "等你拍板中…"
 		}
 		sub := ""
-		if audioOn {
+		if showGerman {
 			sub = "…welches magst du?"
 		}
 		opts := append([]string(nil), ev.Options...)
 		p.mu.Lock()
 		p.bubble = BubbleState{
-			Visible: true, Mode: "asking", Title: "选哪个好呢？", Body: body, Sub: sub, Options: opts,
+			Visible: true, Mode: "asking", Title: title, Body: body, Sub: sub, Options: opts,
 			Expires: 0,
 		}
 		p.uiDirty = true
@@ -903,6 +1023,9 @@ func (p *PetController) applyAnimGraph() {
 
 	switch st {
 	case "working":
+		if p.video.IsClipPlaying("green_idle_to_working") {
+			return
+		}
 		if pose == "idle" {
 			if p.playVideoClip("green_idle_to_working", false, 1.45, false, func() {
 				p.mu.Lock()
@@ -962,6 +1085,9 @@ func (p *PetController) applyAnimGraph() {
 		}
 		p.mu.Unlock()
 	case "asking":
+		if p.video.IsClipPlaying("green_idle_to_asking") {
+			return
+		}
 		if pose == "idle" {
 			if p.playVideoClip("green_idle_to_asking", false, 1.45, false, func() {
 				p.mu.Lock()
@@ -987,6 +1113,9 @@ func (p *PetController) applyAnimGraph() {
 			return
 		}
 	case "error":
+		if p.video.IsClipPlaying("green_idle_to_error") {
+			return
+		}
 		if pose == "idle" {
 			if p.playVideoClip("green_idle_to_error", false, 1.45, false, func() {
 				p.mu.Lock()
@@ -1012,8 +1141,7 @@ func (p *PetController) applyAnimGraph() {
 			return
 		}
 	case "idle":
-		curKey := p.video.CurrentClipKey()
-		if curKey == "green_working_to_done_idle" || curKey == "green_walk_to_idle" {
+		if p.video.IsClipPlaying("green_working_to_done_idle") || p.video.IsClipPlaying("green_walk_to_idle") {
 			return
 		}
 		if pose == "asking" {
@@ -1883,7 +2011,8 @@ func (p *PetController) onRightClick(x, y int) {
 		Open:          true,
 		AnchorX:       x,
 		AnchorY:       y,
-		AudioEnabled:  p.audioEnabled,
+		AudioEnabled:  p.audioVolume > 0,
+		AudioVolume:   p.audioVolume,
 		StrollEnabled: p.strollEnabled,
 		Pinned:        p.pinned,
 	}
@@ -1892,10 +2021,25 @@ func (p *PetController) onRightClick(x, y int) {
 	p.mu.Unlock()
 }
 
+func (p *PetController) updateMenuSliderFromX(x int, persist bool) {
+	r := p.volSliderRect
+	if r.W <= 4 {
+		return
+	}
+	vol := int(math.Round(float64(x-r.X) / float64(r.W) * 100.0))
+	p.setAudioVolume(vol, persist)
+}
+
 func (p *PetController) onMouseDown(x, y int) {
 	if hr, ok := p.hitTestUI(x, y); ok {
 		p.ptrDown = true
 		p.ptrHandledUI = true
+		if hr.Kind == "menu_vol_slider" {
+			p.draggingVolSlider = true
+			p.volSliderRect = hr
+			p.updateMenuSliderFromX(x, false)
+			return
+		}
 		p.handleUIClick(hr)
 		return
 	}
@@ -1975,6 +2119,10 @@ func (p *PetController) onMouseMove(x, y int) {
 			p.uiDirty = true
 		}
 		p.mu.Unlock()
+		return
+	}
+	if p.draggingVolSlider {
+		p.updateMenuSliderFromX(x, false)
 		return
 	}
 	if p.ptrHandledUI {
@@ -2122,6 +2270,13 @@ func (p *PetController) onMouseUp(x, y int) {
 	if !p.ptrDown {
 		return
 	}
+	if p.draggingVolSlider {
+		p.draggingVolSlider = false
+		p.updateMenuSliderFromX(x, true)
+		p.ptrDown = false
+		p.ptrHandledUI = false
+		return
+	}
 	wasUI := p.ptrHandledUI
 	wasDrag := p.ptrDragActive
 	dt := time.Since(p.ptrDownAt)
@@ -2137,6 +2292,12 @@ func (p *PetController) onMouseUp(x, y int) {
 }
 
 func (p *PetController) onMouseCaptureLost() {
+	if p.draggingVolSlider {
+		p.draggingVolSlider = false
+		p.mu.Lock()
+		p.savePrefsLocked()
+		p.mu.Unlock()
+	}
 	p.ptrDown = false
 	p.ptrHandledUI = false
 	p.finishNativeDrag()
@@ -2170,7 +2331,9 @@ func (p *PetController) handleCompanionEvent(ev sseStateEvent) {
 	p.currentState = st
 	p.lastStateEv = ev
 	beh := p.behavior
-	audioOn := p.audioEnabled
+	vol := p.audioVolume
+	// Unified 10% German whisper easter egg for Done/Asking/Error (synced between subtitle & WAV!).
+	playGerman := p.rng.Float64() < 0.10
 	p.mu.Unlock()
 
 	if st != "idle" {
@@ -2180,8 +2343,8 @@ func (p *PetController) handleCompanionEvent(ev sseStateEvent) {
 		}
 	}
 	if ev.Reason != "manual_behavior" {
-		p.showStateBubble(ev)
-		p.audio.HandleState(st, audioOn)
+		zhKey, deKey := p.audio.HandleState(st, vol, playGerman)
+		p.showStateBubble(ev, playGerman, zhKey, deKey)
 	}
 	p.applyAnimGraph()
 }

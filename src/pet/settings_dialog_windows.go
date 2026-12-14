@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"syscall"
@@ -17,11 +18,13 @@ var (
 	procFrameRect      = modUser32.NewProc("FrameRect")
 	procInvalidateRect = modUser32.NewProc("InvalidateRect")
 	procSetWindowTextW = modUser32.NewProc("SetWindowTextW")
+	procEllipse        = modGdi32.NewProc("Ellipse")
 )
 
 const (
 	ctrlIDFreqBase  = 3010 // 3010..3013 for quiet/relaxed/normal/lively segmented pills
 	ctrlIDFreqHint  = 3019
+	ctrlIDVolHint   = 3020
 	ctrlIDSelfEdit  = 3002
 	ctrlIDUserEdit  = 3003
 	ctrlIDBtnSave   = 3004
@@ -99,9 +102,14 @@ var (
 
 type settingsDialog struct {
 	hwnd         uintptr
+	dpiScale     float64
 	hFreqHint    uintptr
 	hFreqBtns    [4]uintptr
 	selectedFreq int
+	hVolHint     uintptr
+	volRect      winRect // interactive slider hit/paint rect
+	volume       int     // 0..100
+	volDragging  bool
 	hEditSelf    uintptr
 	hEditUser    uintptr
 	hFont        uintptr
@@ -112,14 +120,21 @@ type settingsDialog struct {
 	hBrushBorder uintptr
 	editSelfRect winRect
 	editUserRect winRect
-	onSave       func(freq, selfName, userName string)
+	onSave       func(freq string, volume int, selfName, userName string)
 }
 
 func colorRef(r, g, b uint8) uintptr {
 	return uintptr(uint32(r) | uint32(g)<<8 | uint32(b)<<16)
 }
 
-func openSettingsDialog(ownerHwnd uintptr, dpiScale float64, curFreq, curSelf, curUser string, onSave func(freq, selfName, userName string)) {
+func formatVolHint(vol int) string {
+	if vol <= 0 {
+		return "语音提醒音量 · 静音 (0%)"
+	}
+	return fmt.Sprintf("语音提醒音量 · %d%%", vol)
+}
+
+func openSettingsDialog(ownerHwnd uintptr, dpiScale float64, curFreq string, curVol int, curSelf, curUser string, onSave func(freq string, volume int, selfName, userName string)) {
 	settingsDlgMu.Lock()
 	if settingsDlgState != nil && settingsDlgState.hwnd != 0 {
 		h := settingsDlgState.hwnd
@@ -132,6 +147,7 @@ func openSettingsDialog(ownerHwnd uintptr, dpiScale float64, curFreq, curSelf, c
 	if dpiScale < 1.0 {
 		dpiScale = 1.0
 	}
+	curVol = clampInt(curVol, 0, 100)
 	sc := func(v int) int32 { return int32(float64(v)*dpiScale + 0.5) }
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
@@ -148,8 +164,8 @@ func openSettingsDialog(ownerHwnd uintptr, dpiScale float64, curFreq, curSelf, c
 		procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 	})
 
-	dlgW := sc(292)
-	dlgH := sc(278)
+	dlgW := sc(296)
+	dlgH := sc(332)
 	wa := getWorkArea()
 	x := (wa.Left + wa.Right - dlgW) / 2
 	y := (wa.Top + wa.Bottom - dlgH) / 2
@@ -169,7 +185,9 @@ func openSettingsDialog(ownerHwnd uintptr, dpiScale float64, curFreq, curSelf, c
 	}
 
 	dlg := &settingsDialog{
+		dpiScale:     dpiScale,
 		selectedFreq: selIdx,
+		volume:       curVol,
 		onSave:       onSave,
 	}
 	dlg.hBrushBg, _, _ = procCreateSolidBrush.Call(colorRef(20, 18, 36))
@@ -228,6 +246,11 @@ func openSettingsDialog(ownerHwnd uintptr, dpiScale float64, curFreq, curSelf, c
 	}
 
 	curY := sc(14)
+	dlg.hVolHint = makeCtrl("STATIC", formatVolHint(curVol), 0, pad, curY, cw, sc(18), ctrlIDVolHint, dlg.hFont)
+	curY += sc(22)
+	dlg.volRect = winRect{Left: pad, Top: curY, Right: pad + cw, Bottom: curY + sc(22)}
+
+	curY += sc(34)
 	dlg.hFreqHint = makeCtrl("STATIC", freqHints[selIdx], 0, pad, curY, cw, sc(18), ctrlIDFreqHint, dlg.hFont)
 	curY += sc(22)
 	segGap := sc(6)
@@ -281,6 +304,83 @@ func (d *settingsDialog) cleanup() {
 	settingsDlgMu.Unlock()
 }
 
+func (d *settingsDialog) updateVolumeFromX(mx int32) {
+	pad := int32(float64(7)*d.dpiScale + 0.5)
+	x0 := d.volRect.Left + pad
+	x1 := d.volRect.Right - pad
+	span := x1 - x0
+	if span < 10 {
+		return
+	}
+	vol := int(float64(mx-x0)/float64(span)*100.0 + 0.5)
+	vol = clampInt(vol, 0, 100)
+	if vol != d.volume {
+		d.volume = vol
+		procSetWindowTextW.Call(d.hVolHint, uintptr(unsafe.Pointer(mustUTF16Ptr(formatVolHint(vol)))))
+		procInvalidateRect.Call(d.hwnd, uintptr(unsafe.Pointer(&d.volRect)), 0)
+		procInvalidateRect.Call(d.hVolHint, 0, 1)
+	}
+}
+
+func (d *settingsDialog) paintVolumeSlider(hdc uintptr) {
+	rc := d.volRect
+	if rc.Right <= rc.Left {
+		return
+	}
+	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), d.hBrushBg)
+	sc := func(v float64) int32 { return int32(v*d.dpiScale + 0.5) }
+
+	pad := sc(7)
+	tx0 := rc.Left + pad
+	tx1 := rc.Right - pad
+	cy := (rc.Top + rc.Bottom) / 2
+	th := sc(3)
+	if th < 2 {
+		th = 2
+	}
+
+	// Background track.
+	trackBg, _, _ := procCreateSolidBrush.Call(colorRef(54, 50, 82))
+	trackPen, _, _ := procCreatePen.Call(0, 1, colorRef(54, 50, 82))
+	oldB, _, _ := procSelectObject.Call(hdc, trackBg)
+	oldP, _, _ := procSelectObject.Call(hdc, trackPen)
+	procRoundRect.Call(hdc, uintptr(tx0), uintptr(cy-th), uintptr(tx1), uintptr(cy+th), uintptr(th*2), uintptr(th*2))
+	procSelectObject.Call(hdc, oldB)
+	procSelectObject.Call(hdc, oldP)
+	procDeleteObject.Call(trackBg)
+	procDeleteObject.Call(trackPen)
+
+	// Active purple filled portion.
+	knobX := tx0 + int32(float64(tx1-tx0)*float64(d.volume)/100.0+0.5)
+	if knobX > tx0+2 {
+		fillBg, _, _ := procCreateSolidBrush.Call(colorRef(124, 106, 246))
+		fillPen, _, _ := procCreatePen.Call(0, 1, colorRef(124, 106, 246))
+		oldB, _, _ = procSelectObject.Call(hdc, fillBg)
+		oldP, _, _ = procSelectObject.Call(hdc, fillPen)
+		procRoundRect.Call(hdc, uintptr(tx0), uintptr(cy-th), uintptr(knobX), uintptr(cy+th), uintptr(th*2), uintptr(th*2))
+		procSelectObject.Call(hdc, oldB)
+		procSelectObject.Call(hdc, oldP)
+		procDeleteObject.Call(fillBg)
+		procDeleteObject.Call(fillPen)
+	}
+
+	// Circular white-lavender knob.
+	kr := sc(7)
+	knobBg, _, _ := procCreateSolidBrush.Call(colorRef(248, 246, 255))
+	knobPenCol := colorRef(124, 106, 246)
+	if d.volume == 0 {
+		knobPenCol = colorRef(140, 134, 172)
+	}
+	knobPen, _, _ := procCreatePen.Call(0, 2, knobPenCol)
+	oldB, _, _ = procSelectObject.Call(hdc, knobBg)
+	oldP, _, _ = procSelectObject.Call(hdc, knobPen)
+	procEllipse.Call(hdc, uintptr(knobX-kr), uintptr(cy-kr), uintptr(knobX+kr), uintptr(cy+kr))
+	procSelectObject.Call(hdc, oldB)
+	procSelectObject.Call(hdc, oldP)
+	procDeleteObject.Call(knobBg)
+	procDeleteObject.Call(knobPen)
+}
+
 func getWindowTextString(hwnd uintptr) string {
 	buf := make([]uint16, 64)
 	n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
@@ -326,6 +426,7 @@ func settingsWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			var rc winRect
 			procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
 			procFillRect.Call(hdc, uintptr(unsafe.Pointer(&rc)), dlg.hBrushBg)
+			dlg.paintVolumeSlider(hdc)
 			if dlg.editSelfRect.Right > dlg.editSelfRect.Left {
 				procFrameRect.Call(hdc, uintptr(unsafe.Pointer(&dlg.editSelfRect)), dlg.hBrushBorder)
 			}
@@ -333,6 +434,30 @@ func settingsWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				procFrameRect.Call(hdc, uintptr(unsafe.Pointer(&dlg.editUserRect)), dlg.hBrushBorder)
 			}
 			procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+			return 0
+		case wmLButtonDown:
+			mx, my := signedLoHi16(lParam)
+			if int32(mx) >= dlg.volRect.Left-4 && int32(mx) <= dlg.volRect.Right+4 &&
+				int32(my) >= dlg.volRect.Top-4 && int32(my) <= dlg.volRect.Bottom+4 {
+				dlg.volDragging = true
+				procSetCapture.Call(hwnd)
+				dlg.updateVolumeFromX(int32(mx))
+				return 0
+			}
+		case wmMouseMove:
+			if dlg.volDragging {
+				mx, _ := signedLoHi16(lParam)
+				dlg.updateVolumeFromX(int32(mx))
+				return 0
+			}
+		case wmLButtonUp:
+			if dlg.volDragging {
+				dlg.volDragging = false
+				procReleaseCapture.Call()
+				return 0
+			}
+		case wmCaptureChanged:
+			dlg.volDragging = false
 			return 0
 		case wmCtlColorDlg, wmCtlColorStat:
 			procSetTextColor.Call(wParam, colorRef(224, 218, 255))
@@ -403,7 +528,7 @@ func settingsWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				selfName := getWindowTextString(dlg.hEditSelf)
 				userName := getWindowTextString(dlg.hEditUser)
 				if dlg.onSave != nil {
-					dlg.onSave(freq, selfName, userName)
+					dlg.onSave(freq, dlg.volume, selfName, userName)
 				}
 				procDestroyWindow.Call(hwnd)
 				return 0

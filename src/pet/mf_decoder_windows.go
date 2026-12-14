@@ -397,6 +397,7 @@ func loadStaticImageFrame(path string) (*VideoFrame, error) {
 // videoSlot holds one playing video (or static fallback) plus its playback timing.
 type videoSlot struct {
 	clipKey    string
+	path       string
 	reader     *MFVideoReader
 	frame      VideoFrame
 	hasFrame   bool
@@ -450,6 +451,18 @@ func (s *videoSlot) advance(now time.Time) (bool, func()) {
 		if eof {
 			if s.loop {
 				if err := s.reader.Rewind(); err != nil {
+					// Fallback: reopen reader if SetCurrentPosition(0) fails so looping never freezes.
+					if s.path != "" {
+						s.reader.Close()
+						s.reader = nil
+						if rd, openErr := openMFVideoReader(s.path); openErr == nil {
+							s.reader = rd
+							s.startedAt = now
+							s.lastTsNs = -1
+							elapsedNs = 0
+							continue
+						}
+					}
 					return changed, nil
 				}
 				s.startedAt = now
@@ -485,6 +498,7 @@ type VideoEngine struct {
 	active       *videoSlot
 	next         *videoSlot
 	currentKey   string
+	playGen      uint64
 	mixStart     time.Time
 	mixDuration  time.Duration
 	isMixing     bool
@@ -542,6 +556,20 @@ func (e *VideoEngine) CurrentClipKey() string {
 	return e.currentKey
 }
 
+// IsClipPlaying returns true only if clipKey is active and still has a live, non-ended decoder.
+func (e *VideoEngine) IsClipPlaying(clipKey string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.currentKey != clipKey {
+		return false
+	}
+	cur := e.active
+	if e.isMixing && e.next != nil {
+		cur = e.next
+	}
+	return cur != nil && cur.reader != nil && !cur.ended
+}
+
 func (e *VideoEngine) ActiveFlipX() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -560,24 +588,37 @@ func (e *VideoEngine) PlayClip(clipKey, path string, loop bool, speed float64, f
 		return false
 	}
 	e.mu.Lock()
-	if clipKey == e.currentKey && loop && e.active != nil && !e.active.ended {
-		if !e.isMixing && e.active.flipX != flipX {
-			e.active.flipX = flipX
+	// Check the currently playing slot (e.next during a crossfade, otherwise e.active).
+	// Must verify reader != nil && !ended so a closed or finished slot is NEVER mistaken for playing!
+	curSlot := e.active
+	if e.isMixing && e.next != nil {
+		curSlot = e.next
+	}
+	if clipKey == e.currentKey && loop && curSlot != nil && curSlot.reader != nil && !curSlot.ended {
+		if curSlot.flipX != flipX {
+			curSlot.flipX = flipX
 			e.forceDirty = true
 		}
 		e.mu.Unlock()
 		return true
 	}
+	e.playGen++
+	myGen := e.playGen
 	// Close the active MFSourceReader BEFORE opening the incoming one (keeping active.frame intact
 	// for the 180-220ms crossfade). This guarantees at most ONE H.264 decoder ever exists in RAM!
-	if e.active != nil && e.active.reader != nil {
-		e.active.reader.Close()
-		e.active.reader = nil
+	if e.active != nil {
+		e.active.onEnd = nil
+		if e.active.reader != nil {
+			e.active.reader.Close()
+			e.active.reader = nil
+		}
 	}
 	if e.next != nil {
 		e.next.close()
 		e.next = nil
 	}
+	e.isMixing = false
+	e.currentKey = ""
 	e.mu.Unlock()
 
 	rd, err := openMFVideoReader(path)
@@ -587,6 +628,7 @@ func (e *VideoEngine) PlayClip(clipKey, path string, loop bool, speed float64, f
 	// Decode the very first frame immediately so crossfade starts with real pixels (zero black flash).
 	slot := &videoSlot{
 		clipKey:    clipKey,
+		path:       path,
 		reader:     rd,
 		keyEnabled: keyEnabled,
 		flipX:      flipX,
@@ -613,6 +655,12 @@ func (e *VideoEngine) PlayClip(clipKey, path string, loop bool, speed float64, f
 	slot.startedAt = time.Now()
 
 	e.mu.Lock()
+	if e.playGen != myGen {
+		// Superseded by a newer PlayClip/ShowAnchor while we were opening Media Foundation.
+		e.mu.Unlock()
+		slot.close()
+		return false
+	}
 	e.currentKey = clipKey
 	if e.active == nil {
 		e.active = slot
@@ -643,6 +691,7 @@ func (e *VideoEngine) ShowAnchor(key, path string, keyEnabled bool) bool {
 		keyEnabled: keyEnabled,
 	}
 	e.mu.Lock()
+	e.playGen++
 	if e.active != nil {
 		e.active.close()
 	}
@@ -683,17 +732,21 @@ func (e *VideoEngine) Tick(now time.Time) (bool, []func()) {
 	var cbs []func()
 
 	if e.active != nil {
-		if ch, cb := e.active.advance(now); ch {
+		ch, cb := e.active.advance(now)
+		if ch {
 			dirty = true
-		} else if cb != nil {
+		}
+		if cb != nil {
 			cbs = append(cbs, cb)
 		}
 	}
 	if e.isMixing && e.next != nil {
 		dirty = true
-		if ch, cb := e.next.advance(now); ch {
+		ch, cb := e.next.advance(now)
+		if ch {
 			dirty = true
-		} else if cb != nil {
+		}
+		if cb != nil {
 			cbs = append(cbs, cb)
 		}
 		dur := e.mixDuration

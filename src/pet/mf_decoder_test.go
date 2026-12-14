@@ -167,7 +167,7 @@ func TestMFVideoReaderBenchmark(t *testing.T) {
 		HoverID: "m_stroll",
 		Menu: ContextMenuState{
 			Open: true, AnchorX: 95, AnchorY: 140,
-			AudioEnabled: true, StrollEnabled: true, Pinned: false,
+			AudioEnabled: true, AudioVolume: 45, StrollEnabled: true, Pinned: false,
 		},
 	})
 	if len(hits) < 12 {
@@ -271,5 +271,84 @@ func TestMFLeakCheck(t *testing.T) {
 	fmt.Printf("After FreeOSMemory: WS=%5.1f MB  Priv=%5.1f MB  GoHeapSys=%4.1f MB\n", ws, priv, gh)
 	if priv > 120 {
 		t.Fatalf("possible memory leak after 15 open/close cycles: Priv=%.1f MB", priv)
+	}
+}
+
+func TestVideoEngineWorkingTransitionAndLoop(t *testing.T) {
+	dir := filepath.Join("..", "..", "assets", "video")
+	idleToWork := filepath.Join(dir, "green_idle_to_working.mp4")
+	workLoop := filepath.Join(dir, "green_working_baroque_loop.mp4")
+	workToDone := filepath.Join(dir, "green_working_to_done_idle.mp4")
+	if _, err := os.Stat(idleToWork); err != nil {
+		t.Skip("video assets not found")
+	}
+
+	eng := newVideoEngine()
+	defer eng.Close()
+
+	// 1. Play green_idle_to_working at speed=1.45 (exact production speed) and simulate 41ms ticks.
+	//    Previously, when the last frame decoded (changed=true) AND the next catch-up step hit EOF
+	//    in the same Tick, `else if cb != nil` silently dropped onEnd and froze the pet!
+	transitionFired := false
+	if !eng.PlayClip("green_idle_to_working", idleToWork, false, 1.45, false, true, func() {
+		transitionFired = true
+		eng.PlayClip("green_working_baroque_loop", workLoop, true, 1.0, false, true, nil)
+	}) {
+		t.Fatalf("failed to open green_idle_to_working")
+	}
+
+	simNow := time.Now()
+	for i := 0; i < 300 && !transitionFired; i++ {
+		simNow = simNow.Add(41 * time.Millisecond)
+		_, cbs := eng.Tick(simNow)
+		for _, cb := range cbs {
+			cb()
+		}
+	}
+	if !transitionFired {
+		t.Fatalf("green_idle_to_working onEnd NEVER fired at 1.45x speed (animation froze on last frame!)")
+	}
+	if got := eng.CurrentClipKey(); got != "green_working_baroque_loop" {
+		t.Fatalf("expected green_working_baroque_loop after transition, got %q", got)
+	}
+
+	// 2. Simulate 20 seconds of green_working_baroque_loop (multiple full loops) and verify frames keep advancing!
+	//    Also call PlayClip(same loop key) mid-mix and mid-loop (simulating repeated SSE "working" events).
+	framesAdvanced := 0
+	for i := 0; i < 480; i++ {
+		simNow = simNow.Add(41 * time.Millisecond)
+		if i == 2 || i == 100 || i == 250 {
+			if !eng.PlayClip("green_working_baroque_loop", workLoop, true, 1.0, false, true, nil) {
+				t.Fatalf("repeated PlayClip(green_working_baroque_loop) failed at tick %d", i)
+			}
+		}
+		dirty, cbs := eng.Tick(simNow)
+		for _, cb := range cbs {
+			cb()
+		}
+		if dirty {
+			framesAdvanced++
+		}
+	}
+	if framesAdvanced < 300 {
+		t.Fatalf("green_working_baroque_loop stalled during 20s loop simulation: only %d/480 ticks advanced", framesAdvanced)
+	}
+
+	// 3. Also verify green_working_to_done_idle at speed=1.25 fires onEnd reliably.
+	doneFired := false
+	if !eng.PlayClip("green_working_to_done_idle", workToDone, false, 1.25, false, true, func() {
+		doneFired = true
+	}) {
+		t.Fatalf("failed to open green_working_to_done_idle")
+	}
+	for i := 0; i < 300 && !doneFired; i++ {
+		simNow = simNow.Add(41 * time.Millisecond)
+		_, cbs := eng.Tick(simNow)
+		for _, cb := range cbs {
+			cb()
+		}
+	}
+	if !doneFired {
+		t.Fatalf("green_working_to_done_idle onEnd NEVER fired at 1.25x speed")
 	}
 }

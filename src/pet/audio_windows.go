@@ -5,8 +5,11 @@ package main
 import (
 	"encoding/binary"
 	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -22,7 +25,8 @@ const (
 )
 
 // AudioPlayer plays studio Mandarin & German whisper WAV cues using native winmm.dll PlaySoundW
-// with in-memory PCM gain scaling and instant cancellation (~0.1 MB RAM, zero external deps).
+// with in-memory perceptual PCM volume scaling, dynamic multi-clip non-repeating shuffle pools,
+// and instant cancellation (~0.1 MB RAM, zero external deps).
 type AudioPlayer struct {
 	mu             sync.Mutex
 	audioDir       string
@@ -30,11 +34,16 @@ type AudioPlayer struct {
 	cancelCh       chan struct{}
 	lastCuedState  string
 	lastIdleSighAt time.Time
+	lastPickKey    map[string]string // prefix -> last played clip key (prevents immediate repeats)
+	rng            *rand.Rand
 }
 
 func newAudioPlayer(pluginRoot string) *AudioPlayer {
 	return &AudioPlayer{
-		audioDir: filepath.Join(pluginRoot, "assets", "audio"),
+		audioDir:       filepath.Join(pluginRoot, "assets", "audio"),
+		lastIdleSighAt: time.Now(),
+		lastPickKey:    make(map[string]string),
+		rng:            rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
 }
 
@@ -55,43 +64,120 @@ func (a *AudioPlayer) ResetCuedState() {
 	a.mu.Unlock()
 }
 
-func (a *AudioPlayer) HandleState(state string, enabled bool) {
-	if !enabled {
+// volumeToGain converts 0..100 UI slider volume into a smooth perceptual amplitude gain (0..1).
+func volumeToGain(volume int) float64 {
+	if volume <= 0 {
+		return 0
+	}
+	if volume >= 100 {
+		return 1.0
+	}
+	v := float64(volume) / 100.0
+	return math.Pow(v, 1.35)
+}
+
+// listPoolKeys discovers all WAV clip keys matching exact "<base>.wav" or "<base>_*.wav"
+// (e.g. zh_v2_done.wav, zh_v2_done_2.wav ... zh_v2_done_5.wav) in sorted deterministic order.
+func (a *AudioPlayer) listPoolKeys(base string) []string {
+	entries, err := os.ReadDir(a.audioDir)
+	if err != nil {
+		return nil
+	}
+	wantExact := strings.ToLower(base + ".wav")
+	wantPref := strings.ToLower(base + "_")
+	var keys []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		low := strings.ToLower(name)
+		if !strings.HasSuffix(low, ".wav") {
+			continue
+		}
+		if low == wantExact || strings.HasPrefix(low, wantPref) {
+			keys = append(keys, strings.TrimSuffix(name, filepath.Ext(name)))
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// pickVariantKeyLocked picks a clip key from "<base>" pool without repeating the immediately previous clip.
+func (a *AudioPlayer) pickVariantKeyLocked(base string) string {
+	keys := a.listPoolKeys(base)
+	if len(keys) == 0 {
+		return base
+	}
+	if len(keys) == 1 {
+		a.lastPickKey[base] = keys[0]
+		return keys[0]
+	}
+	prev := a.lastPickKey[base]
+	cands := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if k != prev {
+			cands = append(cands, k)
+		}
+	}
+	if len(cands) == 0 {
+		cands = keys
+	}
+	chosen := cands[a.rng.Intn(len(cands))]
+	a.lastPickKey[base] = chosen
+	return chosen
+}
+
+// HandleState triggers state voice cues at the configured 0..100 volume, returning the selected
+// Mandarin & German clip keys so UI speech bubbles can match the exact spoken variation.
+func (a *AudioPlayer) HandleState(state string, volume int, playGerman bool) (zhKey, deKey string) {
+	masterGain := volumeToGain(volume)
+	if masterGain <= 0.001 {
 		a.Stop()
-		return
+		return "", ""
 	}
 	if state == "working" {
 		a.ResetCuedState()
 		a.Stop()
-		return
+		return "", ""
 	}
 	if state == "idle" {
 		a.ResetCuedState()
 		a.mu.Lock()
-		due := time.Since(a.lastIdleSighAt) > 10*time.Minute
+		due := time.Since(a.lastIdleSighAt) >= 10*time.Minute
+		var sighKey string
 		if due {
 			a.lastIdleSighAt = time.Now()
+			sighKey = a.pickVariantKeyLocked("de_idle_sigh")
 		}
 		a.mu.Unlock()
-		if due {
-			go a.playSequence([]cueStep{{key: "de_idle_sigh", gain: 0.50}})
+		if due && sighKey != "" {
+			go a.playSequence([]cueStep{{key: sighKey, gain: masterGain * 0.55}})
 		}
-		return
+		return "", ""
 	}
 
 	a.mu.Lock()
 	if (state == "asking" || state == "error") && a.lastCuedState == state {
 		a.mu.Unlock()
-		return
+		return "", ""
 	}
 	a.lastCuedState = state
+	a.lastIdleSighAt = time.Now()
+	zhKey = a.pickVariantKeyLocked("zh_v2_" + state)
+	if playGerman {
+		deKey = a.pickVariantKeyLocked("de_" + state)
+	}
 	a.mu.Unlock()
 
 	steps := []cueStep{
-		{key: "zh_v2_" + state, gain: 0.95},
-		{key: "de_" + state, gain: 0.58, delayBefore: 220 * time.Millisecond},
+		{key: zhKey, gain: masterGain},
+	}
+	if playGerman && deKey != "" {
+		steps = append(steps, cueStep{key: deKey, gain: masterGain * 0.62, delayBefore: 220 * time.Millisecond})
 	}
 	go a.playSequence(steps)
+	return zhKey, deKey
 }
 
 type cueStep struct {
@@ -124,7 +210,7 @@ func (a *AudioPlayer) playSequence(steps []cueStep) {
 		if err != nil || len(raw) < 44 {
 			continue
 		}
-		scaled, dur := scaleWAV16(raw, 0.85*st.gain)
+		scaled, dur := scaleWAV16(raw, st.gain)
 
 		a.mu.Lock()
 		select {

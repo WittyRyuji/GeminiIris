@@ -25,10 +25,19 @@ func TestPrefsPersistenceAndSettings(t *testing.T) {
 		t.Fatalf("persisted prefs mismatch: audio=%v stroll=%v pinned=%v", p2.audioEnabled, p2.strollEnabled, p2.pinned)
 	}
 
-	p.saveSettings("quiet", "Iris", "指挥官")
+	p.saveSettings("quiet", 35, "Iris", "指挥官")
 	p3 := newPetController(tmpDir, tmpDir, "http://127.0.0.1:47921", 1.25)
-	if p3.idleFrequency != "quiet" || p3.selfName != "Iris" || p3.userName != "指挥官" {
-		t.Fatalf("persisted settings mismatch: freq=%q self=%q user=%q", p3.idleFrequency, p3.selfName, p3.userName)
+	if p3.idleFrequency != "quiet" || p3.audioVolume != 35 || !p3.audioEnabled || p3.selfName != "Iris" || p3.userName != "指挥官" {
+		t.Fatalf("persisted settings mismatch: freq=%q vol=%d audio=%v self=%q user=%q", p3.idleFrequency, p3.audioVolume, p3.audioEnabled, p3.selfName, p3.userName)
+	}
+	// Quick mute & unmute restores remembered non-zero volume (35%).
+	p3.executeAction("toggle_audio", "")
+	if p3.audioVolume != 0 || p3.audioEnabled {
+		t.Fatalf("mute failed: vol=%d en=%v", p3.audioVolume, p3.audioEnabled)
+	}
+	p3.executeAction("toggle_audio", "")
+	if p3.audioVolume != 35 || !p3.audioEnabled {
+		t.Fatalf("unmute did not restore 35%%: vol=%d en=%v", p3.audioVolume, p3.audioEnabled)
 	}
 
 	gotLine := p3.formatDialogue("%Self%不是在偷看，%User%别误会。")
@@ -200,6 +209,29 @@ func TestWin32ClickTriggersL2DAndContextMenu(t *testing.T) {
 	if afterAudio == beforeAudio {
 		t.Fatalf("clicking m_audio did not toggle audioEnabled (remained %v)", afterAudio)
 	}
+
+	// 3. Test dragging the volume slider inside the right-click menu to ~50%.
+	var sliderRect uiHitRect
+	for _, h := range hits {
+		if h.ID == "m_vol_slider" {
+			sliderRect = h
+			break
+		}
+	}
+	if sliderRect.W <= 10 {
+		t.Fatalf("m_vol_slider hit rect missing from context menu")
+	}
+	midX := sliderRect.X + sliderRect.W/2
+	midY := sliderRect.Y + sliderRect.H/2
+	p.onMouseDown(midX, midY)
+	p.onMouseMove(sliderRect.X+sliderRect.W/4, midY)
+	p.onMouseUp(sliderRect.X+sliderRect.W/4, midY)
+	p.mu.RLock()
+	volGot := p.audioVolume
+	p.mu.RUnlock()
+	if volGot < 20 || volGot > 30 {
+		t.Fatalf("dragging volume slider to 25%% yielded audioVolume=%d, want ~25", volGot)
+	}
 }
 
 func TestAudioPlayerWAVPlayback(t *testing.T) {
@@ -231,8 +263,47 @@ func TestAudioPlayerWAVPlayback(t *testing.T) {
 		}
 		count++
 	}
-	if count < 7 {
-		t.Fatalf("expected >=7 WAV cues, found %d", count)
+	if count < 19 {
+		t.Fatalf("expected >=19 WAV cues (7 done + 4 asking + 4 error + 4 de), found %d", count)
+	}
+	if volumeToGain(0) != 0 || volumeToGain(100) != 1.0 || volumeToGain(25) <= 0 || volumeToGain(25) >= 0.25 {
+		t.Fatalf("unexpected perceptual volumeToGain curve: 0=%.3f 25=%.3f 100=%.3f", volumeToGain(0), volumeToGain(25), volumeToGain(100))
+	}
+	ap := newAudioPlayer(filepath.Join("..", ".."))
+	if time.Since(ap.lastIdleSighAt) >= time.Minute {
+		t.Fatalf("newAudioPlayer must initialize lastIdleSighAt to now so idle sigh does not fire immediately")
+	}
+
+	// Verify real repo audio pools (Done=7, Asking=4, Error=4) match title maps and never repeat consecutively.
+	poolExpect := []struct {
+		base   string
+		wantN  int
+		titles map[string]string
+	}{
+		{"zh_v2_done", 7, doneTitleByClip},
+		{"zh_v2_asking", 4, askingTitleByClip},
+		{"zh_v2_error", 4, errorTitleByClip},
+	}
+	for _, pe := range poolExpect {
+		keys := ap.listPoolKeys(pe.base)
+		if len(keys) != pe.wantN {
+			t.Fatalf("pool %s: expected %d keys, got %d (%v)", pe.base, pe.wantN, len(keys), keys)
+		}
+		for _, k := range keys {
+			if pe.titles[k] == "" {
+				t.Fatalf("pool %s: missing bubble title mapping for clip %q", pe.base, k)
+			}
+		}
+		prev := ""
+		for i := 0; i < 20; i++ {
+			ap.mu.Lock()
+			got := ap.pickVariantKeyLocked(pe.base)
+			ap.mu.Unlock()
+			if got == prev {
+				t.Fatalf("pool %s: pickVariantKeyLocked repeated %q consecutively on iteration %d", pe.base, got, i)
+			}
+			prev = got
+		}
 	}
 }
 

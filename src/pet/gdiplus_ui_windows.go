@@ -136,6 +136,7 @@ type ContextMenuState struct {
 	AnchorX       int
 	AnchorY       int
 	AudioEnabled  bool
+	AudioVolume   int // 0..100
 	StrollEnabled bool
 	Pinned        bool
 	HoverID       string
@@ -775,18 +776,19 @@ func RenderUIOverlay(dst []byte, in UIOverlayInput) []uiHitRect {
 		sT := float32(math.Ceil(in.SafeInsets.Top*float64(H))) + px(6)
 		sB := float32(math.Ceil(in.SafeInsets.Bottom*float64(H))) + px(6)
 
-		mw := px(156)
-		if maxW := W - sL - sR; mw > maxW && maxW >= px(124) {
+		mw := px(162)
+		if maxW := W - sL - sR; mw > maxW && maxW >= px(132) {
 			mw = maxW
 		}
 		pad := px(7)
+		volBlockH := px(42)
 		itemH := px(25)
 		rowH := px(24)
 		sepH := px(9)
 		gap := px(2.5)
 
-		// 3 toggles + sep + 2 beh rows + sep + 1 size row + 3 action items.
-		mh := pad*2 + itemH*6 + rowH*3 + sepH*2 + gap*10
+		// 1 volume slider block + 2 toggles + sep + 2 beh rows + sep + 1 size row + 3 action items.
+		mh := pad*2 + volBlockH + itemH*5 + rowH*3 + sepH*2 + gap*10
 
 		mx := float32(in.Menu.AnchorX)
 		my := float32(in.Menu.AnchorY)
@@ -817,6 +819,71 @@ func RenderUIOverlay(dst []byte, in UIOverlayInput) []uiHitRect {
 		innerX := mx + pad
 		innerW := mw - pad*2
 		curY := my + pad
+
+		// Volume header (click to quick-mute/unmute) + draggable 0..100% starlit-violet slider bar.
+		vol := in.Menu.AudioVolume
+		if vol < 0 {
+			vol = 0
+		} else if vol > 100 {
+			vol = 100
+		}
+		volHeadH := px(21)
+		if in.HoverID == "m_audio" {
+			drawRoundCardSDF(dst, in.WinW, in.WinH, innerX, curY, innerW, volHeadH, px(6), rgba8{139, 124, 246, 86}, rgba8{}, rgba8{}, 0, 0, false, 0, false, 0)
+		}
+		surf.drawText("语音音量", fItem, argb(255, 243, 240, 255), rectF{X: innerX + px(7), Y: curY, W: innerW - px(48), H: volHeadH}, stringAlignNear, stringAlignCenter)
+
+		valPillW := px(36)
+		valPillH := px(15)
+		valPillX := innerX + innerW - valPillW - px(6)
+		valPillY := curY + (volHeadH-valPillH)*0.5
+		valFill := rgba8{255, 255, 255, 36}
+		valTxtCol := argb(200, 235, 232, 255)
+		valTxt := "静音"
+		if vol > 0 {
+			valFill = rgba8{124, 106, 246, 224}
+			valTxtCol = argb(255, 255, 255, 255)
+			valTxt = fmt.Sprintf("%d%%", vol)
+		}
+		drawRoundCardSDF(dst, in.WinW, in.WinH, valPillX, valPillY, valPillW, valPillH, valPillH*0.5, valFill, rgba8{}, rgba8{}, 0, 0, false, 0, false, 0)
+		surf.drawText(valTxt, fTag, valTxtCol, rectF{X: valPillX, Y: valPillY - px(0.5), W: valPillW, H: valPillH}, stringAlignCenter, stringAlignCenter)
+		hits = append(hits, uiHitRect{
+			ID: "m_audio", Kind: "menu_act", Action: "toggle_audio",
+			X: int(innerX), Y: int(curY), W: int(innerW), H: int(volHeadH),
+		})
+
+		// Slider track & thumb knob.
+		trackPadX := px(9)
+		trackX := innerX + trackPadX
+		trackW := innerW - trackPadX*2
+		trackH := px(5)
+		sliderAreaY := curY + volHeadH + px(2)
+		sliderAreaH := volBlockH - volHeadH - px(2)
+		trackY := sliderAreaY + (sliderAreaH-trackH)*0.5
+		drawRoundCardSDF(dst, in.WinW, in.WinH, trackX, trackY, trackW, trackH, trackH*0.5, rgba8{255, 255, 255, 44}, rgba8{}, rgba8{}, 0, 0, false, 0, false, 0)
+
+		volFrac := float32(vol) / 100.0
+		fillW := trackW * volFrac
+		if fillW >= px(4) {
+			drawRoundCardSDF(dst, in.WinW, in.WinH, trackX, trackY, fillW, trackH, trackH*0.5, rgba8{124, 106, 246, 242}, rgba8{}, rgba8{}, 0, 0, false, 0, false, 0)
+		}
+		knobD := px(12)
+		if in.HoverID == "m_vol_slider" {
+			knobD = px(13.5)
+		}
+		knobX := trackX + trackW*volFrac - knobD*0.5
+		knobY := trackY + trackH*0.5 - knobD*0.5
+		knobBorder := rgba8{124, 106, 246, 240}
+		if vol == 0 {
+			knobBorder = rgba8{160, 154, 188, 220}
+		}
+		drawRoundCardSDF(dst, in.WinW, in.WinH, knobX, knobY, knobD, knobD, knobD*0.5, rgba8{248, 246, 255, 255}, knobBorder, rgba8{}, 0, 0, false, 0, false, 0)
+
+		hits = append(hits, uiHitRect{
+			ID: "m_vol_slider", Kind: "menu_vol_slider", Action: "set_volume",
+			X: int(trackX), Y: int(sliderAreaY - px(2)), W: int(trackW), H: int(sliderAreaH + px(4)),
+		})
+		curY += volBlockH + gap
 
 		drawToggleItem := func(id, label, act string, on bool) {
 			if in.HoverID == id {
@@ -883,7 +950,6 @@ func RenderUIOverlay(dst []byte, in UIOverlayInput) []uiHitRect {
 			curY += rowH + gap
 		}
 
-		drawToggleItem("m_audio", "语音提醒", "toggle_audio", in.Menu.AudioEnabled)
 		drawToggleItem("m_stroll", "遛弯 / 趴边", "toggle_stroll", in.Menu.StrollEnabled)
 		drawToggleItem("m_pin", "始终置顶", "toggle_pin", in.Menu.Pinned)
 

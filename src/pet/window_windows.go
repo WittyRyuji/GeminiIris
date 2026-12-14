@@ -414,8 +414,9 @@ func bringWindowToForeground(hwnd uintptr) bool {
 
 // focusAntigravityAndJump brings the Antigravity desktop window cleanly to the foreground and,
 // if Antigravity is currently viewing a different conversation, switches directly to `title`
-// via Antigravity's official Ctrl+K conversation search palette (without touching the clipboard).
-func focusAntigravityAndJump(convID, title string) {
+// via Antigravity's official Ctrl+K conversation search palette under a brief (<500ms) visual
+// freeze overlay so the search palette flicker is completely hidden.
+func focusAntigravityAndJump(ui *NativePetWindow, petHwnd uintptr, petPinned bool, convID, title string) {
 	cleanTitle := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(title), "…"))
 	if cleanTitle == "新对话" || cleanTitle == "当前对话" || strings.HasPrefix(cleanTitle, "对话 #") {
 		cleanTitle = ""
@@ -464,6 +465,8 @@ func focusAntigravityAndJump(convID, title string) {
 		return
 	}
 
+	fgBefore, _, _ := procGetForegroundWindowWin.Call()
+	wasFG := fgBefore == target
 	if !bringWindowToForeground(target) {
 		return
 	}
@@ -472,29 +475,51 @@ func focusAntigravityAndJump(convID, title string) {
 		return
 	}
 
+	tStart := time.Now()
+	if !wasFG {
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Capture & show a click-through, non-activating freeze snapshot over Antigravity
+	// (strict 420ms watchdog ceiling; PrintWindow ~30ms also settles foreground focus).
+	closeFreeze := showWindowFreezeOverlay(ui, target, petHwnd, petPinned, 420*time.Millisecond)
+	defer closeFreeze()
+
 	// Verify Antigravity still owns foreground before every step so no key ever leaks elsewhere.
 	const (
 		vkControl = 0x11
 		vkKeyK    = 0x4B
 		vkReturn  = 0x0D
 	)
-	time.Sleep(80 * time.Millisecond)
 	if fg, _, _ := procGetForegroundWindowWin.Call(); fg != target {
 		return
 	}
 	sendVirtualKeyChord(vkControl, vkKeyK)
 
-	time.Sleep(180 * time.Millisecond)
+	// Tight snappy timings when Antigravity is already hot in foreground (~250ms total with crossfade),
+	// with a small safety cushion when waking from background (~300ms total).
+	afterPalette := 65 * time.Millisecond
+	afterType := 75 * time.Millisecond
+	if !wasFG {
+		afterPalette = 85 * time.Millisecond
+		afterType = 95 * time.Millisecond
+	}
+
+	time.Sleep(afterPalette)
 	if fg, _, _ := procGetForegroundWindowWin.Call(); fg != target {
 		return
 	}
 	sendUnicodeText(cleanTitle)
 
-	time.Sleep(240 * time.Millisecond)
+	time.Sleep(afterType)
 	if fg, _, _ := procGetForegroundWindowWin.Call(); fg != target {
 		return
 	}
 	sendVirtualKeyChord(0, vkReturn)
+
+	// Brief settle for Ctrl+K modal unmount + target chat paint, then smooth 45ms cross-dissolve.
+	settle := computePostEnterSettle(time.Since(tStart), 50*time.Millisecond, 25*time.Millisecond, 270*time.Millisecond)
+	time.Sleep(settle)
 }
 
 func setClipboardTextW(text string) {

@@ -1,0 +1,107 @@
+//go:build windows
+
+package main
+
+import (
+	"runtime"
+	"testing"
+	"time"
+	"unsafe"
+)
+
+func TestFreezeOverlayUpdateLayeredWindowOpaque(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if !ensureFreezeOverlayClass() {
+		t.Fatal("ensureFreezeOverlayClass failed")
+	}
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	exStyle := uintptr(wsExLayered | wsExTransparent | wsExNoActivate | wsExToolWindow)
+	hwnd, _, _ := procCreateWindowExW.Call(
+		exStyle,
+		uintptr(unsafe.Pointer(mustUTF16Ptr("IrisFreezeOverlayClass"))),
+		0,
+		wsPopup,
+		0, 0, 64, 64,
+		0, 0, hInst, 0,
+	)
+	if hwnd == 0 {
+		t.Fatal("CreateWindowExW failed")
+	}
+	defer procDestroyWindow.Call(hwnd)
+
+	screenDC, _, _ := procGetDC.Call(0)
+	if screenDC == 0 {
+		t.Fatal("GetDC(0) failed")
+	}
+	defer procReleaseDC.Call(0, screenDC)
+
+	memDC, _, _ := procCreateCompatibleDC.Call(screenDC)
+	if memDC == 0 {
+		t.Fatal("CreateCompatibleDC failed")
+	}
+	defer procDeleteDC.Call(memDC)
+
+	bmp, _, _ := procCreateCompatibleBitmap.Call(screenDC, 64, 64)
+	if bmp == 0 {
+		t.Fatal("CreateCompatibleBitmap failed")
+	}
+	oldBmp, _, _ := procSelectObject.Call(memDC, bmp)
+	defer func() {
+		procSelectObject.Call(memDC, oldBmp)
+		procDeleteObject.Call(bmp)
+	}()
+
+	dstPt := winPoint{X: 0, Y: 0}
+	srcPt := winPoint{X: 0, Y: 0}
+	sz := winSize{CX: 64, CY: 64}
+	bf := blendFunction{BlendOp: acSrcOver, SourceConstantAlpha: 255, AlphaFormat: 0}
+	updated, _, err := procUpdateLayeredWindow.Call(
+		hwnd,
+		screenDC,
+		uintptr(unsafe.Pointer(&dstPt)),
+		uintptr(unsafe.Pointer(&sz)),
+		memDC,
+		uintptr(unsafe.Pointer(&srcPt)),
+		0,
+		uintptr(unsafe.Pointer(&bf)),
+		ulwAlpha,
+	)
+	if updated == 0 {
+		t.Fatalf("UpdateLayeredWindow with opaque compatible bitmap failed: %v", err)
+	}
+	// Verify opacity-only crossfade update (hdcSrc = 0) works on the cached DWM surface.
+	bfFade := blendFunction{BlendOp: acSrcOver, SourceConstantAlpha: 128, AlphaFormat: 0}
+	faded, _, errFade := procUpdateLayeredWindow.Call(hwnd, 0, 0, 0, 0, 0, 0, uintptr(unsafe.Pointer(&bfFade)), ulwAlpha)
+	if faded == 0 {
+		t.Fatalf("UpdateLayeredWindow alpha-only fade failed: %v", errFade)
+	}
+}
+
+func TestComputeFreezeCropRectAndBudget(t *testing.T) {
+	// Standard Windows 11 window with 7px invisible resize shadow on left/right/bottom.
+	winRC := winRect{Left: 93, Top: 50, Right: 1707, Bottom: 957}
+	visRC := winRect{Left: 100, Top: 50, Right: 1700, Bottom: 950}
+	dx, dy, sx, sy, w, h, ok := computeFreezeCropRect(winRC, visRC)
+	if !ok {
+		t.Fatal("expected valid freeze crop rect")
+	}
+	if dx != 100 || dy != 50 || sx != 7 || sy != 0 || w != 1600 || h != 900 {
+		t.Fatalf("unexpected crop rect: dst=(%d,%d) src=(%d,%d) size=%dx%d", dx, dy, sx, sy, w, h)
+	}
+
+	// Ensure post-Enter settle stays strictly inside the <500ms budget.
+	sFast := computePostEnterSettle(295*time.Millisecond, 110*time.Millisecond, 35*time.Millisecond, 460*time.Millisecond)
+	if sFast != 110*time.Millisecond {
+		t.Fatalf("expected full 110ms settle when elapsed=295ms, got %v", sFast)
+	}
+	sTight := computePostEnterSettle(400*time.Millisecond, 110*time.Millisecond, 35*time.Millisecond, 460*time.Millisecond)
+	if sTight != 60*time.Millisecond {
+		t.Fatalf("expected trimmed 60ms settle when elapsed=400ms, got %v", sTight)
+	}
+	sOver := computePostEnterSettle(455*time.Millisecond, 110*time.Millisecond, 35*time.Millisecond, 460*time.Millisecond)
+	if sOver != 35*time.Millisecond {
+		t.Fatalf("expected min 35ms settle when elapsed=455ms, got %v", sOver)
+	}
+}

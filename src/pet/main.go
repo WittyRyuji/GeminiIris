@@ -2117,13 +2117,16 @@ func (p *PetController) handleUIClick(hr uiHitRect) {
 			next = append(next, item)
 		}
 		p.unreadSessions = append([]SessionNotice(nil), next...)
-		if len(p.unreadSessions) == 0 {
-			p.inboxOpen = false
-		}
+		p.inboxOpen = false
+		pinned := p.pinned
 		p.hoverID = ""
 		p.uiDirty = true
 		p.mu.Unlock()
-		go focusAntigravityAndJump(convID, title)
+		var petHwnd uintptr
+		if p.win != nil {
+			petHwnd = p.win.HWND()
+		}
+		go focusAntigravityAndJump(p.win, petHwnd, pinned, convID, title)
 		go p.markSessionRead(convID)
 	case "inbox_clear_all":
 		p.mu.Lock()

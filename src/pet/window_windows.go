@@ -412,6 +412,40 @@ func bringWindowToForeground(hwnd uintptr) bool {
 	return fgNow == hwnd
 }
 
+// windowTitleMatchesConversation checks whether an Antigravity desktop window's Win32 title
+// is already displaying targetTitle, accounting for Antigravity's ~25-char "..." title truncation
+// (e.g. "Code Localization And Err..." vs "Code Localization And Error…") as well as the
+// "<Conversation> - <Workspace>..." format (e.g. "Gemini Iris - WittyWorkGo...").
+func windowTitleMatchesConversation(winTitle, targetTitle string) bool {
+	wt := strings.TrimSpace(strings.ToLower(winTitle))
+	rawTarget := strings.TrimSpace(targetTitle)
+	want := strings.TrimSpace(strings.ToLower(strings.TrimSuffix(strings.TrimSuffix(rawTarget, "…"), "...")))
+	if wt == "" || want == "" {
+		return false
+	}
+	if wt == want {
+		return true
+	}
+	if idx := strings.Index(wt, " - "); idx > 0 {
+		convPart := strings.TrimSpace(wt[:idx])
+		if convPart == want {
+			return true
+		}
+		if (strings.HasSuffix(rawTarget, "…") || strings.HasSuffix(rawTarget, "...")) &&
+			len([]rune(want)) >= 8 && strings.HasPrefix(convPart, want) {
+			return true
+		}
+		return false
+	}
+	if strings.HasSuffix(wt, "...") || strings.HasSuffix(wt, "…") {
+		wtStem := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(wt, "..."), "…"))
+		if len([]rune(wtStem)) >= 8 && (strings.HasPrefix(want, wtStem) || strings.HasPrefix(wtStem, want)) {
+			return true
+		}
+	}
+	return false
+}
+
 // focusAntigravityAndJump brings the Antigravity desktop window cleanly to the foreground and,
 // if Antigravity is currently viewing a different conversation, switches directly to `title`
 // via Antigravity's official Ctrl+K conversation search palette under a brief (<500ms) visual
@@ -423,7 +457,6 @@ func focusAntigravityAndJump(ui *NativePetWindow, petHwnd uintptr, petPinned boo
 	}
 
 	var exactHwnd, anyAgHwnd uintptr
-	wantLower := strings.ToLower(cleanTitle)
 
 	cb := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
 		vis, _, _ := procIsWindowVisibleWin.Call(hwnd)
@@ -446,7 +479,7 @@ func focusAntigravityAndJump(ui *NativePetWindow, petHwnd uintptr, petPinned boo
 		if anyAgHwnd == 0 {
 			anyAgHwnd = hwnd
 		}
-		if wantLower != "" && strings.Contains(strings.ToLower(wt), wantLower) {
+		if cleanTitle != "" && windowTitleMatchesConversation(wt, title) {
 			exactHwnd = hwnd
 			return 0
 		}
@@ -481,8 +514,8 @@ func focusAntigravityAndJump(ui *NativePetWindow, petHwnd uintptr, petPinned boo
 	}
 
 	// Capture & show a click-through, non-activating freeze snapshot over Antigravity
-	// (strict 420ms watchdog ceiling; PrintWindow ~30ms also settles foreground focus).
-	closeFreeze := showWindowFreezeOverlay(ui, target, petHwnd, petPinned, 420*time.Millisecond)
+	// (strict 450ms watchdog ceiling; PrintWindow ~30ms also settles foreground focus).
+	closeFreeze := showWindowFreezeOverlay(ui, target, petHwnd, petPinned, 450*time.Millisecond)
 	defer closeFreeze()
 
 	// Verify Antigravity still owns foreground before every step so no key ever leaks elsewhere.
@@ -496,13 +529,13 @@ func focusAntigravityAndJump(ui *NativePetWindow, petHwnd uintptr, petPinned boo
 	}
 	sendVirtualKeyChord(vkControl, vkKeyK)
 
-	// Tight snappy timings when Antigravity is already hot in foreground (~250ms total with crossfade),
-	// with a small safety cushion when waking from background (~300ms total).
-	afterPalette := 65 * time.Millisecond
-	afterType := 75 * time.Millisecond
+	// Reliable filter-debounce timings (~330ms total including 45ms crossfade, strictly <500ms),
+	// preventing Enter from firing before Ctrl+K finishes filtering long titles.
+	afterPalette := 85 * time.Millisecond
+	afterType := 115 * time.Millisecond
 	if !wasFG {
-		afterPalette = 85 * time.Millisecond
-		afterType = 95 * time.Millisecond
+		afterPalette = 100 * time.Millisecond
+		afterType = 130 * time.Millisecond
 	}
 
 	time.Sleep(afterPalette)
@@ -518,7 +551,7 @@ func focusAntigravityAndJump(ui *NativePetWindow, petHwnd uintptr, petPinned boo
 	sendVirtualKeyChord(0, vkReturn)
 
 	// Brief settle for Ctrl+K modal unmount + target chat paint, then smooth 45ms cross-dissolve.
-	settle := computePostEnterSettle(time.Since(tStart), 50*time.Millisecond, 25*time.Millisecond, 270*time.Millisecond)
+	settle := computePostEnterSettle(time.Since(tStart), 55*time.Millisecond, 25*time.Millisecond, 360*time.Millisecond)
 	time.Sleep(settle)
 }
 

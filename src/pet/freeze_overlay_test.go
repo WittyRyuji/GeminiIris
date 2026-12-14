@@ -105,3 +105,27 @@ func TestComputeFreezeCropRectAndBudget(t *testing.T) {
 		t.Fatalf("expected min 35ms settle when elapsed=455ms, got %v", sOver)
 	}
 }
+
+func TestWindowTitleMatchesConversation(t *testing.T) {
+	cases := []struct {
+		winTitle    string
+		targetTitle string
+		want        bool
+	}{
+		// Exact reproduction of the reported bug: AG truncates long titles at 25 chars ("..."),
+		// while SessionNotice truncates at 28 chars ("…").
+		{"Code Localization And Err...", "Code Localization And Error…", true},
+		{"Code Localization And Err...", "Code Localization And Error Handling", true},
+		{"Gemini Iris - WittyWorkGo...", "Gemini Iris", true},
+		{"Gemini Iris - WittyWorkGo...", "Gemini Iris 2", false},
+		{"Code Localization And Err...", "Gemini Iris", false},
+		{"Gemini Iris - WittyWorkGo...", "Code Localization And Error…", false},
+		{"Antigravity", "Gemini Iris", false},
+		{"中文特别长的对话标题截断测试...", "中文特别长的对话标题截断测试完整版…", true},
+	}
+	for _, tc := range cases {
+		if got := windowTitleMatchesConversation(tc.winTitle, tc.targetTitle); got != tc.want {
+			t.Errorf("windowTitleMatchesConversation(%q, %q) = %v, want %v", tc.winTitle, tc.targetTitle, got, tc.want)
+		}
+	}
+}

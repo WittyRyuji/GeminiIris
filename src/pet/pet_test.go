@@ -456,3 +456,41 @@ func TestOverheadBadgesInboxAndWorkingMicroBubbles(t *testing.T) {
 		}
 	}
 }
+
+func TestStrollRoamIdlePreservesMemorizedHome(t *testing.T) {
+	tmpDir := t.TempDir()
+	p := newPetController(tmpDir, tmpDir, "http://127.0.0.1:47921", 1.25)
+
+	// User explicitly dragged Iris to a custom workstation (homeX=320, homeY=410).
+	p.mu.Lock()
+	p.hasHome = true
+	p.homeX = 320
+	p.homeY = 410
+	p.savePrefsLocked()
+	p.mu.Unlock()
+
+	// After strolling finishes, Iris enters "roam_idle" (standing idle away from home, NOT "home").
+	p.setBehavior("roam_idle", false, "")
+	p.mu.RLock()
+	if p.behavior != "roam_idle" || !isStandingFullBody(p.behavior) {
+		t.Fatalf("expected roam_idle full-body state, got %q", p.behavior)
+	}
+	if p.homeX != 320 || p.homeY != 410 {
+		t.Fatalf("stroll must never mutate memorized home: got (%d,%d)", p.homeX, p.homeY)
+	}
+	p.mu.RUnlock()
+
+	// When Working arrives while in roam_idle, behavior transitions back to "home" via returnHome
+	// (instead of sitting down on the baroque chair at the stroll spot!).
+	p.handleCompanionEvent(sseStateEvent{Seq: 1, State: "working", Reason: "thinking"})
+	p.mu.RLock()
+	behAfterWork := p.behavior
+	hx, hy := p.homeX, p.homeY
+	p.mu.RUnlock()
+	if behAfterWork != "home" {
+		t.Fatalf("expected working during roam_idle to return home, got behavior=%q", behAfterWork)
+	}
+	if hx != 320 || hy != 410 {
+		t.Fatalf("memorized home drifted after returnHome: got (%d,%d), want (320,410)", hx, hy)
+	}
+}

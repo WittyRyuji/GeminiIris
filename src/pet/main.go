@@ -176,7 +176,7 @@ type PetController struct {
 	currentPose      string
 	lastStateSeq     uint64
 	lastStateEv      sseStateEvent
-	behavior         string // "home" | "stroll" | "stroll_stop" | "peek_right" | "peek_left" | "peek_bottom" | "peek_window_top"
+	behavior         string // "home" | "roam_idle" | "stroll" | "stroll_stop" | "peek_right" | "peek_left" | "peek_bottom" | "peek_window_top"
 	peekMood         string // "curious" | "impatient" | "bored"
 	flipX            bool
 	manualDock       bool
@@ -969,6 +969,10 @@ func (p *PetController) playVideoClip(clipKey string, loop bool, speed float64, 
 	return p.video.PlayClip(clipKey, path, loop, speed, flipX, isGreen, onEnd)
 }
 
+func isStandingFullBody(beh string) bool {
+	return beh == "home" || beh == "roam_idle"
+}
+
 func (p *PetController) applyAnimGraph() {
 	p.mu.Lock()
 	st := p.currentState
@@ -988,32 +992,40 @@ func (p *PetController) applyAnimGraph() {
 			if p.playVideoClip("green_walk_side", true, 1.45, flip, nil) {
 				return
 			}
+		case "roam_idle":
+			p.mu.Lock()
+			p.currentPose = "idle"
+			p.flipX = false
+			p.mu.Unlock()
+			p.video.SetMixDuration(220 * time.Millisecond)
+			if p.playVideoClip("green_idle_loop", true, 1.0, false, nil) {
+				return
+			}
 		case "stroll_stop":
 			p.video.SetMixDuration(220 * time.Millisecond)
 			if p.playVideoClip("green_walk_to_idle", false, 1.65, false, func() {
 				p.mu.Lock()
-				p.behavior = "home"
+				p.behavior = "roam_idle"
 				p.currentPose = "idle"
 				p.flipX = false
-				if p.serverState != "" && p.serverState != "done" {
-					p.currentState = p.serverState
-				}
-				curSt := p.currentState
+				activeServer := p.serverState != "" && p.serverState != "done" && p.serverState != "idle"
 				p.mu.Unlock()
-				if curSt == "idle" {
-					p.playVideoClip("green_idle_loop", true, 1.0, false, nil)
+				if activeServer {
+					go p.returnHome(false)
 				} else {
-					p.applyAnimGraph()
+					p.playVideoClip("green_idle_loop", true, 1.0, false, nil)
 				}
 			}) {
 				return
 			}
 			p.mu.Lock()
-			p.behavior = "home"
-			if p.serverState != "" && p.serverState != "done" {
-				p.currentState = p.serverState
-			}
+			p.behavior = "roam_idle"
+			activeServer := p.serverState != "" && p.serverState != "done" && p.serverState != "idle"
 			p.mu.Unlock()
+			if activeServer {
+				go p.returnHome(false)
+				return
+			}
 		case "peek_right", "peek_left":
 			p.video.SetMixDuration(180 * time.Millisecond)
 			if mood == "" {
@@ -1623,10 +1635,10 @@ func (p *PetController) triggerBehavior(kind string, manual bool) {
 			if _, ok := p.videos["green_walk_to_idle"]; !movingRight && ok {
 				p.setBehavior("stroll_stop", false, "")
 				if p.sleepGen(gen, 2400*time.Millisecond) && p.isStillIdle(gen) {
-					p.setBehavior("home", false, "")
+					p.setBehavior("roam_idle", false, "")
 				}
 			} else {
-				p.setBehavior("home", false, "")
+				p.setBehavior("roam_idle", false, "")
 			}
 		}
 
@@ -1923,7 +1935,7 @@ func (p *PetController) handleTouchPoke(clientX, clientY int) {
 		if overpoked {
 			ln := touchLines["overpoked"][0]
 			p.showChatBubble(ln.Body, ln.Sub, 4800*time.Millisecond)
-			if _, hasClip := p.videos["green_touch_ears"]; st == "idle" && beh == "home" && hasClip {
+			if _, hasClip := p.videos["green_touch_ears"]; st == "idle" && isStandingFullBody(beh) && hasClip {
 				p.mu.Lock()
 				p.inTouchReaction = true
 				p.mu.Unlock()
@@ -1931,7 +1943,7 @@ func (p *PetController) handleTouchPoke(clientX, clientY int) {
 				p.playVideoClip("green_touch_ears", false, 1.0, false, nil)
 				t := time.AfterFunc(2600*time.Millisecond, func() {
 					p.mu.RLock()
-					ok := p.currentState == "idle" && p.behavior == "home"
+					ok := p.currentState == "idle" && isStandingFullBody(p.behavior)
 					p.mu.RUnlock()
 					if ok {
 						p.triggerHuffFleeToEdge("哼……%User%再乱戳%Self%，今天就只在这里盯着你干活了。", "…lass mich kurz in Ruhe.")
@@ -1948,7 +1960,7 @@ func (p *PetController) handleTouchPoke(clientX, clientY int) {
 	}
 
 	ln := p.pickTouchLine(zone)
-	if st == "idle" && beh == "home" {
+	if st == "idle" && isStandingFullBody(beh) {
 		if clipKey, ok := zoneReactionClip[zone]; ok {
 			if _, exists := p.videos[clipKey]; exists {
 				p.mu.Lock()
@@ -1960,7 +1972,7 @@ func (p *PetController) handleTouchPoke(clientX, clientY int) {
 					p.playVideoClip(clipKey, false, 1.0, false, nil)
 					t := time.AfterFunc(4350*time.Millisecond, func() {
 						p.mu.RLock()
-						ok := p.currentState == "idle" && p.behavior == "home"
+						ok := p.currentState == "idle" && isStandingFullBody(p.behavior)
 						p.mu.RUnlock()
 						if ok {
 							p.triggerHuffFleeToEdge("哼，离%User%远点。反省好了再叫%Self%。", "…Idiot.")
@@ -1973,9 +1985,9 @@ func (p *PetController) handleTouchPoke(clientX, clientY int) {
 					p.playVideoClip(clipKey, false, 1.0, false, func() {
 						p.mu.Lock()
 						p.inTouchReaction = false
-						idleHome := p.currentState == "idle" && p.behavior == "home"
+						idleStanding := p.currentState == "idle" && isStandingFullBody(p.behavior)
 						p.mu.Unlock()
-						if idleHome {
+						if idleStanding {
 							p.video.SetMixDuration(200 * time.Millisecond)
 							p.playVideoClip("green_idle_loop", true, 1.0, false, nil)
 						} else {

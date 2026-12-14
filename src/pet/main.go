@@ -31,14 +31,17 @@ type petServerInfo struct {
 }
 
 type sseStateEvent struct {
-	Seq       uint64   `json:"seq"`
-	State     string   `json:"state"`
-	Reason    string   `json:"reason,omitempty"`
-	ToolName  string   `json:"toolName,omitempty"`
-	Detail    string   `json:"detail,omitempty"`
-	Question  string   `json:"question,omitempty"`
-	Options   []string `json:"options,omitempty"`
-	Timestamp int64    `json:"timestamp"`
+	Seq            uint64          `json:"seq"`
+	State          string          `json:"state"`
+	Reason         string          `json:"reason,omitempty"`
+	ToolName       string          `json:"toolName,omitempty"`
+	Detail         string          `json:"detail,omitempty"`
+	Question       string          `json:"question,omitempty"`
+	Options        []string        `json:"options,omitempty"`
+	ConversationID string          `json:"conversationId,omitempty"`
+	ActiveCount    int             `json:"activeCount"`
+	Unread         []SessionNotice `json:"unread,omitempty"`
+	Timestamp      int64           `json:"timestamp"`
 }
 
 type safeInsets struct {
@@ -124,6 +127,18 @@ var touchLines = map[string][]touchLine{
 	},
 }
 
+// workingThoughtLines are occasional quiet micro-bubbles popped during long Working tasks.
+var workingThoughtLines = []touchLine{
+	{"……", ""},
+	{"hmm……", ""},
+	{"好麻烦……算了，还是老老实实拆开看。", "…so umständlich."},
+	{"这一段逻辑有点绕，容%Self%再理一遍。", "…Moment, kurz nachdenken."},
+	{"先顺着调用链往下摸，应该快到根因了。", "…gleich hab ich's."},
+	{"嗯……这里藏了个不起眼的边界条件。", "…aha, da versteckt sich was."},
+	{"星盘转得挺顺，再给%Self%一点时间。", "…läuft ganz gut."},
+	{"进度推进中，%User%可以先喝口水。", "…mach kurz Pause."},
+}
+
 // PetController coordinates the pure-Go native Win32 layered window, Media Foundation video engine,
 // real-time chroma-key & starlight orb renderer, dark glassmorphic GDI+ UI, L2D touch reactions,
 // autonomous strolling/peeking/window-top perching, audio cues, and Antigravity SSE bridge.
@@ -187,12 +202,17 @@ type PetController struct {
 	bounceActive  bool
 	startTime     time.Time
 
-	// Speech bubble, custom right-click menu, and interactive hit rectangles.
-	bubble      BubbleState
-	menu        ContextMenuState
-	hoverID     string
-	hitRects    []uiHitRect
-	uiDirty     bool
+	// Speech bubble, custom right-click menu, multi-session inbox, and interactive hit rectangles.
+	bubble            BubbleState
+	menu              ContextMenuState
+	unreadSessions    []SessionNotice
+	inboxOpen         bool
+	workingStartedAt  time.Time
+	nextWorkBubbleAt  time.Time
+	lastWorkBubbleIdx int
+	hoverID           string
+	hitRects          []uiHitRect
+	uiDirty           bool
 
 	// L2D touch interaction state.
 	touchIdx          map[string]int
@@ -253,8 +273,9 @@ func newPetController(pluginRoot, dataDir, companionURL string, dpiScale float64
 		selfName:      "我",
 		userName:      "Ryuji",
 		rng:           rand.New(rand.NewSource(time.Now().UnixNano())),
-		touchIdx:      make(map[string]int),
-		startTime:     time.Now(),
+		touchIdx:          make(map[string]int),
+		lastWorkBubbleIdx: -1,
+		startTime:         time.Now(),
 		uiDirty:       true,
 		stopCh:        make(chan struct{}),
 	}
@@ -2007,6 +2028,7 @@ func (p *PetController) isHoveringInteractive() bool {
 
 func (p *PetController) onRightClick(x, y int) {
 	p.mu.Lock()
+	p.inboxOpen = false
 	p.menu = ContextMenuState{
 		Open:          true,
 		AnchorX:       x,
@@ -2046,13 +2068,19 @@ func (p *PetController) onMouseDown(x, y int) {
 
 	p.mu.Lock()
 	wasMenuOpen := p.menu.Open
+	wasInboxOpen := p.inboxOpen
 	if wasMenuOpen {
 		p.menu.Open = false
 		p.hoverID = ""
 		p.uiDirty = true
 	}
+	if wasInboxOpen {
+		p.inboxOpen = false
+		p.hoverID = ""
+		p.uiDirty = true
+	}
 	p.mu.Unlock()
-	if wasMenuOpen {
+	if wasMenuOpen || wasInboxOpen {
 		p.ptrDown = true
 		p.ptrHandledUI = true
 		return
@@ -2069,6 +2097,42 @@ func (p *PetController) onMouseDown(x, y int) {
 
 func (p *PetController) handleUIClick(hr uiHitRect) {
 	switch hr.Kind {
+	case "badge_toggle":
+		p.mu.Lock()
+		p.inboxOpen = !p.inboxOpen
+		p.menu.Open = false
+		p.hoverID = ""
+		p.uiDirty = true
+		p.mu.Unlock()
+	case "inbox_open":
+		convID := hr.Value
+		var title string
+		p.mu.Lock()
+		next := p.unreadSessions[:0]
+		for _, item := range p.unreadSessions {
+			if item.ConversationID == convID {
+				title = item.Title
+				continue
+			}
+			next = append(next, item)
+		}
+		p.unreadSessions = append([]SessionNotice(nil), next...)
+		if len(p.unreadSessions) == 0 {
+			p.inboxOpen = false
+		}
+		p.hoverID = ""
+		p.uiDirty = true
+		p.mu.Unlock()
+		go focusAntigravityAndJump(convID, title)
+		go p.markSessionRead(convID)
+	case "inbox_clear_all":
+		p.mu.Lock()
+		p.unreadSessions = nil
+		p.inboxOpen = false
+		p.hoverID = ""
+		p.uiDirty = true
+		p.mu.Unlock()
+		go p.markSessionRead("")
 	case "bubble_close":
 		p.hideBubble()
 	case "bubble_opt":
@@ -2315,6 +2379,7 @@ func (p *PetController) onMouseLeave() {
 // --- Companion SSE Client ---
 
 func (p *PetController) handleCompanionEvent(ev sseStateEvent) {
+	now := time.Now()
 	p.mu.Lock()
 	if ev.Seq > 0 && ev.Seq <= p.lastStateSeq {
 		p.mu.Unlock()
@@ -2327,14 +2392,57 @@ func (p *PetController) handleCompanionEvent(ev sseStateEvent) {
 	if st == "" {
 		st = "idle"
 	}
+	prevSt := p.currentState
 	p.serverState = st
 	p.currentState = st
 	p.lastStateEv = ev
+	p.unreadSessions = append([]SessionNotice(nil), ev.Unread...)
+	if len(p.unreadSessions) == 0 {
+		p.inboxOpen = false
+	}
+	if st == "working" {
+		if p.workingStartedAt.IsZero() {
+			p.workingStartedAt = now
+			p.nextWorkBubbleAt = now.Add(time.Duration(14+p.rng.Intn(11)) * time.Second)
+		}
+	} else {
+		p.workingStartedAt = time.Time{}
+		p.nextWorkBubbleAt = time.Time{}
+	}
+	p.uiDirty = true
 	beh := p.behavior
 	vol := p.audioVolume
 	// Unified 10% German whisper easter egg for Done/Asking/Error (synced between subtitle & WAV!).
 	playGerman := p.rng.Float64() < 0.10
 	p.mu.Unlock()
+
+	// Background session notification while a higher-priority session owns the body animation:
+	// do NOT interrupt the active body animation; chime + brief toast + overhead badge!
+	if ev.Reason == "session_done_bg" || ev.Reason == "session_error_bg" || ev.Reason == "session_asking_bg" {
+		bgKind := "done"
+		switch ev.Reason {
+		case "session_error_bg":
+			bgKind = "error"
+		case "session_asking_bg":
+			bgKind = "asking"
+		}
+		zhKey, deKey := p.audio.PlayBackgroundCue(bgKind, vol, playGerman)
+		toastEv := ev
+		toastEv.State = bgKind
+		p.showStateBubble(toastEv, playGerman, zhKey, deKey)
+		return
+	}
+
+	// Quiet unread-list updates (read/dismiss or async title resolution): no sound chime.
+	if ev.Reason == "session_read" || ev.Reason == "session_title_updated" {
+		if st != prevSt {
+			if st == "idle" || st == "working" {
+				p.hideBubble()
+			}
+			p.applyAnimGraph()
+		}
+		return
+	}
 
 	if st != "idle" {
 		p.clearReactionExitTimer()
@@ -2347,6 +2455,42 @@ func (p *PetController) handleCompanionEvent(ev sseStateEvent) {
 		p.showStateBubble(ev, playGerman, zhKey, deKey)
 	}
 	p.applyAnimGraph()
+}
+
+func (p *PetController) markSessionRead(convID string) {
+	baseURL := p.resolveCompanionURL()
+	body, _ := json.Marshal(map[string]string{"conversationId": convID})
+	resp, err := http.Post(baseURL+"/sessions/read", "application/json", bytes.NewReader(body))
+	if err == nil && resp != nil {
+		_ = resp.Body.Close()
+	}
+}
+
+func (p *PetController) maybeTriggerWorkingBubble(now time.Time) {
+	p.mu.Lock()
+	eligible := p.currentState == "working" &&
+		p.behavior == "home" &&
+		!p.dragging &&
+		!p.menu.Open &&
+		!p.inboxOpen &&
+		!p.bubble.Visible &&
+		!p.workingStartedAt.IsZero() &&
+		!p.nextWorkBubbleAt.IsZero() &&
+		now.After(p.nextWorkBubbleAt)
+	if !eligible {
+		p.mu.Unlock()
+		return
+	}
+	idx := p.rng.Intn(len(workingThoughtLines))
+	if len(workingThoughtLines) > 1 && idx == p.lastWorkBubbleIdx {
+		idx = (idx + 1 + p.rng.Intn(len(workingThoughtLines)-1)) % len(workingThoughtLines)
+	}
+	p.lastWorkBubbleIdx = idx
+	line := workingThoughtLines[idx]
+	p.nextWorkBubbleAt = now.Add(time.Duration(24+p.rng.Intn(19)) * time.Second)
+	p.mu.Unlock()
+
+	p.showChatBubble(line.Body, line.Sub, 3800*time.Millisecond)
 }
 
 func (p *PetController) startSSEBridge() {
@@ -2443,6 +2587,8 @@ func (p *PetController) startRenderLoop() {
 			go cb()
 		}
 
+		p.maybeTriggerWorkingBubble(now)
+
 		// Step scale, warp, bounce, and bubble expiration.
 		p.mu.Lock()
 		dirty := videoDirty || p.uiDirty
@@ -2493,6 +2639,7 @@ func (p *PetController) startRenderLoop() {
 		curScale := p.curScale
 		warpVal := p.warpVal
 		timeSec := float32(now.Sub(p.startTime).Seconds())
+		unreadSnap := append([]SessionNotice(nil), p.unreadSessions...)
 		overlayIn := UIOverlayInput{
 			DPIScale:   p.dpiScale,
 			SafeInsets: p.lastInsets,
@@ -2501,6 +2648,9 @@ func (p *PetController) startRenderLoop() {
 			CurScale:   curScale,
 			Bubble:     p.bubble,
 			Menu:       p.menu,
+			Unread:     unreadSnap,
+			InboxOpen:  p.inboxOpen,
+			TimeSec:    timeSec,
 			HoverID:    p.hoverID,
 		}
 		p.mu.Unlock()

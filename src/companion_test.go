@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -305,5 +306,168 @@ func TestMCPStdioContract(t *testing.T) {
 	}
 	if !strings.Contains(lines[3], appMimeType) || !strings.Contains(lines[3], srv.Origin()) {
 		t.Fatalf("resources/read missing mimeType or CSP origin: %s", lines[3])
+	}
+}
+
+func TestMultiSessionUnreadBadgesAndReadFlow(t *testing.T) {
+	hub := NewCompanionHub(t.TempDir(), t.TempDir())
+	hub.doneDebounceIn = 40 * time.Millisecond
+	hub.doneSettleIn = 60 * time.Millisecond
+
+	// 1. Conv A & Conv B both start Working -> ActiveCount=2.
+	ev, _ := hub.ApplyHook("PreInvocation", HookPayload{ConversationID: "conv-alpha-111"})
+	if ev.State != StateWorking || ev.ActiveCount != 1 {
+		t.Fatalf("conv A start: got state=%s active=%d", ev.State, ev.ActiveCount)
+	}
+	_, _ = hub.ApplyHook("PreInvocation", HookPayload{ConversationID: "conv-beta-222"})
+	hub.mu.RLock()
+	if len(hub.activeConvs) != 2 {
+		t.Fatalf("expected 2 active convs, got %d", len(hub.activeConvs))
+	}
+	hub.mu.RUnlock()
+
+	// 2. Conv A finishes while Conv B is still Working -> stays Working with session_done_bg + Unread[conv-alpha-111]!
+	_, _ = hub.ApplyHook("Stop", HookPayload{ConversationID: "conv-alpha-111", FullyIdle: true})
+	time.Sleep(100 * time.Millisecond)
+	cur := hub.Current()
+	if cur.State != StateWorking || cur.Reason != "session_done_bg" || cur.ActiveCount != 1 {
+		t.Fatalf("expected bg done while B working: got state=%s reason=%s active=%d", cur.State, cur.Reason, cur.ActiveCount)
+	}
+	if len(cur.Unread) != 1 || cur.Unread[0].ConversationID != "conv-alpha-111" || cur.Unread[0].State != StateDone {
+		t.Fatalf("expected unread done for conv-alpha-111, got %+v", cur.Unread)
+	}
+
+	// 3. Conv B asks a question while Conv C starts Working -> Asking takes top priority and is NOT clobbered by C!
+	evAsk, _ := hub.ApplyHook("PreToolUse", HookPayload{
+		ConversationID: "conv-beta-222",
+		ToolCall: &struct {
+			Name string          `json:"name"`
+			Args json.RawMessage `json:"args,omitempty"`
+		}{Name: "ask_question", Args: json.RawMessage(`{"questions":[{"question":"用哪个方案？","options":["方案 A","方案 B"]}]}`)},
+	})
+	if evAsk.State != StateAsking || len(evAsk.Unread) != 2 || evAsk.Unread[0].State != StateAsking {
+		t.Fatalf("expected Asking prioritized first in Unread, got state=%s unread=%+v", evAsk.State, evAsk.Unread)
+	}
+	_, _ = hub.ApplyHook("PreInvocation", HookPayload{ConversationID: "conv-gamma-333"})
+	if hub.Current().State != StateAsking {
+		t.Fatalf("background Conv C PreInvocation clobbered Conv B Asking! got %s", hub.Current().State)
+	}
+
+	// 4. Conv D hits Error -> Error > Ask > Working > Done! Overrides Asking AND sorts #1 in Unread!
+	evErr, _ := hub.ApplyHook("Stop", HookPayload{ConversationID: "conv-delta-444", TerminationReason: "ERROR", Error: "build failed"})
+	if evErr.State != StateError || len(evErr.Unread) != 3 || evErr.Unread[0].State != StateError || evErr.Unread[1].State != StateAsking || evErr.Unread[2].State != StateDone {
+		t.Fatalf("expected Error > Asking > Done priority order, got state=%s unread=%+v", evErr.State, evErr.Unread)
+	}
+	// Background Working on Conv C must NOT clobber Conv D Error!
+	_, _ = hub.ApplyHook("PreInvocation", HookPayload{ConversationID: "conv-gamma-333"})
+	if hub.Current().State != StateError {
+		t.Fatalf("background Working clobbered top-priority Error! got %s", hub.Current().State)
+	}
+
+	// 5. MarkRead cascade: read Conv D (Error) -> falls cleanly to Conv B (Asking)!
+	evAfterErr := hub.MarkRead("conv-delta-444")
+	if evAfterErr.State != StateAsking || len(evAfterErr.Unread) != 2 || evAfterErr.Unread[0].ConversationID != "conv-beta-222" {
+		t.Fatalf("expected cascade Error -> Asking, got state=%s unread=%+v", evAfterErr.State, evAfterErr.Unread)
+	}
+
+	// 6. User replies in Conv A -> auto-clears Conv A from Unread!
+	_, _ = hub.ApplyHook("PreInvocation", HookPayload{ConversationID: "conv-alpha-111"})
+	cur = hub.Current()
+	if len(cur.Unread) != 1 || cur.Unread[0].ConversationID != "conv-beta-222" {
+		t.Fatalf("expected Conv A auto-read on PreInvocation, remaining unread=%+v", cur.Unread)
+	}
+
+	// 7. Mark Conv B (Asking) read -> cascades cleanly to Working (Conv A & C active)!
+	evRead := hub.MarkRead("conv-beta-222")
+	if evRead.State != StateWorking || len(evRead.Unread) != 0 {
+		t.Fatalf("expected Working with 0 unread after reading Conv B, got state=%s unread=%+v", evRead.State, evRead.Unread)
+	}
+
+	// 8. Both Conv A & C finish -> Done settles to Idle while PRESERVING unread ✓ badges!
+	_, _ = hub.ApplyHook("Stop", HookPayload{ConversationID: "conv-alpha-111", FullyIdle: true})
+	_, _ = hub.ApplyHook("Stop", HookPayload{ConversationID: "conv-gamma-333", FullyIdle: true})
+	time.Sleep(180 * time.Millisecond)
+	settled := hub.Current()
+	if settled.State != StateIdle {
+		t.Fatalf("expected settled Idle after Done, got %s", settled.State)
+	}
+	if len(settled.Unread) != 2 {
+		t.Fatalf("expected 2 unread Done badges preserved after settling to Idle, got %+v", settled.Unread)
+	}
+
+	// 9. Clear all unread via MarkRead("")!
+	cleared := hub.MarkRead("")
+	if len(cleared.Unread) != 0 {
+		t.Fatalf("expected 0 unread after MarkRead all, got %+v", cleared.Unread)
+	}
+}
+
+func TestSubagentRollupAndReconcilerCuresZombieWorking(t *testing.T) {
+	hub := NewCompanionHub(t.TempDir(), t.TempDir())
+	hub.doneDebounceIn = 30 * time.Millisecond
+	hub.doneSettleIn = 200 * time.Millisecond
+
+	// 1. Parent starts working, then browser subagent fires PreInvocation with rootConversationId=parent.
+	_, _ = hub.ApplyHook("PreInvocation", HookPayload{ConversationID: "conv-root-1", RootConversationID: "conv-root-1"})
+	_, _ = hub.ApplyHook("PreInvocation", HookPayload{ConversationID: "sub-browser-1", RootConversationID: "conv-root-1"})
+	hub.mu.RLock()
+	if len(hub.activeConvs) != 1 || !hub.activeConvs["conv-root-1"] {
+		t.Fatalf("subagent should roll up into conv-root-1 without creating orphan slot: %+v", hub.activeConvs)
+	}
+	hub.mu.RUnlock()
+
+	// 2. Subagent Stop is ignored (never prematurely completes parent); parent Stop completes cleanly even
+	//    if subagent was user-taken-over and never fired Stop!
+	_, changed := hub.ApplyHook("Stop", HookPayload{ConversationID: "sub-browser-1", RootConversationID: "conv-root-1", FullyIdle: true})
+	if changed || hub.Current().State != StateWorking {
+		t.Fatalf("subagent Stop should not disturb parent Working state: changed=%v state=%s", changed, hub.Current().State)
+	}
+	_, _ = hub.ApplyHook("Stop", HookPayload{ConversationID: "conv-root-1", RootConversationID: "conv-root-1", FullyIdle: true})
+	time.Sleep(80 * time.Millisecond)
+	if hub.Current().State != StateDone {
+		t.Fatalf("parent Stop should reach StateDone with zero zombie subagent lock, got %s", hub.Current().State)
+	}
+
+	// 3. Authoritative ConversationService reconciler reaps a zombie active conversation whose Stop hook was missed!
+	mockLS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/product.v1.ConversationService/GetConversation" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"conv-zombie-9","annotations":{"title":"Gemini Iris"},"state":{"runState":"RUN_STATE_IDLE"}}`))
+	}))
+	defer mockLS.Close()
+
+	lsAddr := strings.TrimPrefix(mockLS.URL, "http://")
+	hub2 := NewCompanionHub(t.TempDir(), t.TempDir())
+	hub2.SetAntigravityLS(lsAddr, "test-csrf")
+	_, _ = hub2.ApplyHook("PreInvocation", HookPayload{ConversationID: "conv-zombie-9"})
+	if hub2.Current().State != StateWorking {
+		t.Fatalf("expected Working before reconcile, got %s", hub2.Current().State)
+	}
+	hub2.reconcileActiveSessionsOnce(0)
+	cur := hub2.Current()
+	if cur.State != StateDone || len(cur.Unread) != 1 || cur.Unread[0].Title != "Gemini Iris" {
+		t.Fatalf("reconciler failed to cure zombie Working: state=%s unread=%+v", cur.State, cur.Unread)
+	}
+
+	// 4. Verify pbtxt annotation title parser (UTF-8 + protobuf octal escapes) and zero-#ID fallback.
+	if got := parsePbtxtTitle(`title:"Gemini Iris"  last_user_view_time:{seconds:123}`); got != "Gemini Iris" {
+		t.Fatalf("parsePbtxtTitle ASCII: got %q", got)
+	}
+	// "\344\273\243\347\240\201" = "代码" in UTF-8 octal escapes.
+	if got := parsePbtxtTitle(`title:"\344\273\243\347\240\201 Review"`); got != "代码 Review" {
+		t.Fatalf("parsePbtxtTitle octal UTF-8: got %q", got)
+	}
+	fakeAG := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(fakeAG, "annotations"), 0o755)
+	_ = os.WriteFile(filepath.Join(fakeAG, "annotations", "conv-pb-1.pbtxt"), []byte(`title:"Gemini Iris"`), 0o644)
+	hub3 := NewCompanionHub(t.TempDir(), filepath.Join(fakeAG, "plugin_data", "iris-companion"))
+	hub3.doneDebounceIn = 10 * time.Millisecond
+	_, _ = hub3.ApplyHook("PreInvocation", HookPayload{ConversationID: "conv-pb-1"})
+	_, _ = hub3.ApplyHook("Stop", HookPayload{ConversationID: "conv-pb-1", FullyIdle: true})
+	time.Sleep(40 * time.Millisecond)
+	if u := hub3.Current().Unread; len(u) != 1 || u[0].Title != "Gemini Iris" {
+		t.Fatalf("expected real pbtxt title 'Gemini Iris', got %+v", u)
 	}
 }

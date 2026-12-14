@@ -142,18 +142,33 @@ type ContextMenuState struct {
 	HoverID       string
 }
 
-// UIOverlayInput bundles all state needed to draw speech bubbles & custom context menus onto the BGRA DIBSection.
+// SessionNotice represents an unread per-conversation status item for the overhead badge & inbox popover.
+type SessionNotice struct {
+	ConversationID string   `json:"conversationId"`
+	Title          string   `json:"title"`
+	State          string   `json:"state"` // "asking" | "error" | "done"
+	Detail         string   `json:"detail,omitempty"`
+	Question       string   `json:"question,omitempty"`
+	Options        []string `json:"options,omitempty"`
+	UpdatedAt      int64    `json:"updatedAt"`
+}
+
+// UIOverlayInput bundles all state needed to draw speech bubbles, overhead status badges,
+// session inbox popovers, and custom context menus onto the BGRA DIBSection.
 type UIOverlayInput struct {
-	WinW        int
-	WinH        int
-	DPIScale    float64
-	SafeInsets  safeInsets
-	Behavior    string
-	State       string
-	CurScale    float64
-	Bubble      BubbleState
-	Menu        ContextMenuState
-	HoverID     string
+	WinW       int
+	WinH       int
+	DPIScale   float64
+	SafeInsets safeInsets
+	Behavior   string
+	State      string
+	CurScale   float64
+	Bubble     BubbleState
+	Menu       ContextMenuState
+	Unread     []SessionNotice
+	InboxOpen  bool
+	TimeSec    float32
+	HoverID    string
 }
 
 // blendPremulOver composites straight-alpha (r,g,b,a in 0..1) OVER premultiplied BGRA pixel at dst[off:off+4].
@@ -491,7 +506,7 @@ func (s *gdipSurface) drawText(text string, font uintptr, color uint32, box rect
 // onto the premultiplied BGRA buffer, returning all interactive click/hover hit rectangles.
 // RenderUIOverlay 在 32bpp 预乘图层上绘制与原版 100% 一致的深紫星夜气泡与自定义右键菜单。
 func RenderUIOverlay(dst []byte, in UIOverlayInput) []uiHitRect {
-	if !in.Bubble.Visible && !in.Menu.Open {
+	if !in.Bubble.Visible && !in.Menu.Open && len(in.Unread) == 0 {
 		return nil
 	}
 	surf, err := openGdipSurface(dst, in.WinW, in.WinH)
@@ -509,8 +524,202 @@ func RenderUIOverlay(dst []byte, in UIOverlayInput) []uiHitRect {
 
 	var hits []uiHitRect
 
+	// 0. Overhead Anime Vector Emote Badge (✓ Done / ! Error / ? Asking) + expandable Session Inbox Popover.
+	if len(in.Unread) > 0 && !in.Menu.Open {
+		W := float32(in.WinW)
+		H := float32(in.WinH)
+		sL := float32(math.Ceil(in.SafeInsets.Left*float64(W))) + px(6)
+		sR := float32(math.Ceil(in.SafeInsets.Right*float64(W))) + px(6)
+		sT := float32(math.Ceil(in.SafeInsets.Top*float64(H))) + px(6)
+		sB := float32(math.Ceil(in.SafeInsets.Bottom*float64(H))) + px(6)
+
+		topState := in.Unread[0].State
+
+		anchorXFrac := float32(0.50)
+		headTopFrac := float32(0.164)
+		switch in.Behavior {
+		case "peek_window_top":
+			anchorXFrac = 0.50
+			headTopFrac = 0.14
+		case "peek_bottom":
+			anchorXFrac = 0.50
+			headTopFrac = 0.627
+		case "peek_right":
+			anchorXFrac = 0.69
+			headTopFrac = 0.261
+		case "peek_left":
+			anchorXFrac = 0.31
+			headTopFrac = 0.261
+		default:
+			if in.State == "working" {
+				headTopFrac = 0.179
+			}
+		}
+
+		tailOnRight := in.Behavior == "peek_right"
+		emoteMargin := px(24)
+		cx := anchorXFrac*W + px(54)
+		if tailOnRight {
+			cx = anchorXFrac*W - px(58)
+		}
+		cy := headTopFrac*H - px(14)
+		if in.Bubble.Visible {
+			// Tuck emote neatly beside Iris's right-ear blossom so it never collides with speech bubble.
+			cy = headTopFrac*H + px(22)
+		}
+		if cx+emoteMargin > W-sR {
+			cx = W - sR - emoteMargin
+		}
+		if cx-emoteMargin < sL {
+			cx = sL + emoteMargin
+		}
+		if cy-emoteMargin < sT {
+			cy = sT + emoteMargin
+		}
+		if cy+emoteMargin > H-sB {
+			cy = H - sB - emoteMargin
+		}
+
+		badgeHit := drawAnimeOverheadEmote(
+			dst, in.WinW, in.WinH, surf,
+			cx, cy, sc,
+			topState, len(in.Unread), in.TimeSec,
+			in.HoverID == "badge_toggle", tailOnRight,
+		)
+		hits = append(hits, badgeHit)
+
+		// Expandable Session Inbox Popover Card when user clicks the overhead emote.
+		if in.InboxOpen {
+			fHead := surf.createFont(int32(pxI(11.5)), fwSemiBold, false)
+			fAct := surf.createFont(int32(pxI(10.0)), fwSemiBold, false)
+			fRowT := surf.createFont(int32(pxI(11.0)), fwSemiBold, false)
+			fRowD := surf.createFont(int32(pxI(9.8)), fwNormal, false)
+			defer procGdipDeleteFont.Call(fHead)
+			defer procGdipDeleteFont.Call(fAct)
+			defer procGdipDeleteFont.Call(fRowT)
+			defer procGdipDeleteFont.Call(fRowD)
+
+			maxRows := len(in.Unread)
+			if maxRows > 4 {
+				maxRows = 4
+			}
+			availW := W - sL - sR
+			pw := px(198)
+			if pw > availW && availW >= px(138) {
+				pw = availW
+			}
+			pad := px(8)
+			headH := px(22)
+			rowH := px(36)
+			rowGap := px(4)
+			ph := pad*2 + headH + px(5) + float32(maxRows)*rowH + float32(max(0, maxRows-1))*rowGap
+
+			pxX := anchorXFrac*W - pw*0.5
+			if pxX < sL {
+				pxX = sL
+			} else if pxX+pw > W-sR {
+				pxX = W - sR - pw
+			}
+			pxY := headTopFrac*H - ph - px(8)
+			if pxY < sT {
+				pxY = min(H-sB-ph, headTopFrac*H+px(38))
+			}
+			if pxY < sT {
+				pxY = sT
+			}
+
+			drawRoundCardSDF(
+				dst, in.WinW, in.WinH,
+				pxX, pxY, pw, ph, px(12),
+				rgba8{22, 20, 38, 252},
+				rgba8{196, 184, 255, 134},
+				rgba8{}, 0, 0,
+				false, 0, false, 0,
+			)
+
+			innerX := pxX + pad
+			innerW := pw - pad*2
+			curY := pxY + pad
+
+			surf.drawText(fmt.Sprintf("待查看会话 (%d)", len(in.Unread)), fHead, argb(255, 245, 242, 255), rectF{X: innerX + px(2), Y: curY, W: innerW - px(58), H: headH}, stringAlignNear, stringAlignCenter)
+
+			clrW := px(52)
+			clrH := px(18)
+			clrX := innerX + innerW - clrW
+			clrY := curY + (headH-clrH)*0.5
+			clrFill := rgba8{255, 255, 255, 28}
+			if in.HoverID == "inbox_clear_all" {
+				clrFill = rgba8{139, 124, 246, 150}
+			}
+			drawRoundCardSDF(dst, in.WinW, in.WinH, clrX, clrY, clrW, clrH, clrH*0.5, clrFill, rgba8{205, 196, 255, 82}, rgba8{}, 0, 0, false, 0, false, 0)
+			surf.drawText("全部已读", fAct, argb(245, 244, 240, 255), rectF{X: clrX, Y: clrY - px(0.5), W: clrW, H: clrH}, stringAlignCenter, stringAlignCenter)
+			hits = append(hits, uiHitRect{
+				ID:     "inbox_clear_all",
+				Kind:   "inbox_clear_all",
+				Action: "inbox_clear_all",
+				X:      int(clrX),
+				Y:      int(clrY),
+				W:      int(clrW),
+				H:      int(clrH),
+			})
+
+			curY += headH + px(5)
+			for i := 0; i < maxRows; i++ {
+				item := in.Unread[i]
+				rowID := fmt.Sprintf("inbox_row_%d", i)
+				rFill := rgba8{255, 255, 255, 18}
+				rBorder := rgba8{205, 196, 255, 50}
+				if in.HoverID == rowID {
+					rFill = rgba8{139, 124, 246, 108}
+					rBorder = rgba8{224, 214, 255, 178}
+				}
+				drawRoundCardSDF(dst, in.WinW, in.WinH, innerX, curY, innerW, rowH, px(8), rFill, rBorder, rgba8{}, 0, 0, false, 0, false, 0)
+
+				miniR := px(9.5)
+				miniCX := innerX + px(6) + miniR
+				miniCY := curY + rowH*0.5
+				drawMiniAnimeEmote(dst, in.WinW, in.WinH, miniCX, miniCY, miniR, item.State)
+
+				textX := miniCX + miniR + px(7)
+				textW := innerW - (textX - innerX) - px(6)
+				title := item.Title
+				if title == "" {
+					title = "新对话"
+				}
+				sub := item.Detail
+				if item.State == "asking" && item.Question != "" {
+					sub = item.Question
+				}
+				if sub == "" {
+					switch item.State {
+					case "asking":
+						sub = "等你拍板 · 点击跳转 AG"
+					case "error":
+						sub = "遇到异常 · 点击跳转 AG"
+					default:
+						sub = "已完成 · 点击跳转 AG"
+					}
+				}
+				surf.drawText(title, fRowT, argb(255, 248, 246, 255), rectF{X: textX, Y: curY + px(3), W: textW, H: px(15)}, stringAlignNear, stringAlignNear)
+				surf.drawText(sub, fRowD, argb(200, 196, 190, 232), rectF{X: textX, Y: curY + px(18), W: textW, H: px(14)}, stringAlignNear, stringAlignNear)
+
+				hits = append(hits, uiHitRect{
+					ID:     rowID,
+					Kind:   "inbox_open",
+					Action: "inbox_open",
+					Value:  item.ConversationID,
+					X:      int(innerX),
+					Y:      int(curY),
+					W:      int(innerW),
+					H:      int(rowH),
+				})
+				curY += rowH + rowGap
+			}
+		}
+	}
+
 	// 1. Speech Bubble (identical style & viewport-safe positioning to pet_ui.html).
-	if in.Bubble.Visible {
+	if in.Bubble.Visible && !in.InboxOpen {
 		fTitle := surf.createFont(int32(pxI(12.5)), fwSemiBold, false)
 		fBody := surf.createFont(int32(pxI(12.0)), fwNormal, false)
 		fSub := surf.createFont(int32(pxI(10.5)), fwNormal, true)

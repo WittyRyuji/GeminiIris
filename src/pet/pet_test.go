@@ -354,3 +354,77 @@ func TestManualBehaviorResumesWorkingAfterInteract(t *testing.T) {
 		t.Fatalf("manual dock during idle should NOT auto-resume")
 	}
 }
+
+func TestOverheadBadgesInboxAndWorkingMicroBubbles(t *testing.T) {
+	if sz := unsafe.Sizeof(winKeyboardInput{}); sz != 40 {
+		t.Fatalf("winKeyboardInput size=%d, want 40 bytes on amd64 Windows", sz)
+	}
+	winW, winH := 300, 538
+	unread := []SessionNotice{
+		{ConversationID: "conv-1", Title: "Gemini Iris", State: "asking", Question: "先发 1.2.2 还是直接做 1.3.0？"},
+		{ConversationID: "conv-2", Title: "WittyWorkGo", State: "error", Detail: "测试断言失败"},
+		{ConversationID: "conv-3", Title: "文档整理", State: "done", Detail: "本轮已完成"},
+	}
+
+	// 1. Single Done ✓ badge, Error ! badge, Asking ? badge, and expanded Session Inbox Popover.
+	for _, tc := range []struct {
+		name      string
+		items     []SessionNotice
+		inboxOpen bool
+		wantHits  int
+	}{
+		{"single_done_check", unread[2:3], false, 1},
+		{"single_error_bang", unread[1:2], false, 1},
+		{"multi_asking_inbox", unread, true, 5}, // badge + clear_all + 3 rows
+	} {
+		buf := make([]byte, winW*winH*4)
+		hits := RenderUIOverlay(buf, UIOverlayInput{
+			WinW: winW, WinH: winH, DPIScale: 1.25, Behavior: "home", State: "working", CurScale: 1.0,
+			Unread:    tc.items,
+			InboxOpen: tc.inboxOpen,
+			TimeSec:   1.2,
+			HoverID:   "inbox_row_0",
+		})
+		if len(hits) != tc.wantHits {
+			t.Fatalf("%s: expected %d hit rects, got %d (%+v)", tc.name, tc.wantHits, len(hits), hits)
+		}
+	}
+
+	// 2. Working random micro-bubbles fire cleanly when due, never repeat consecutively, and respect inboxOpen.
+	tmpDir := t.TempDir()
+	p := newPetController(tmpDir, tmpDir, "http://127.0.0.1:47921", 1.25)
+	p.handleCompanionEvent(sseStateEvent{Seq: 1, State: "working", Reason: "thinking"})
+
+	prevBody := ""
+	for i := 0; i < 6; i++ {
+		p.mu.Lock()
+		p.bubble = BubbleState{}
+		p.nextWorkBubbleAt = time.Now().Add(-time.Second)
+		p.mu.Unlock()
+		p.maybeTriggerWorkingBubble(time.Now())
+		p.mu.RLock()
+		vis := p.bubble.Visible
+		body := p.bubble.Body
+		p.mu.RUnlock()
+		if !vis || body == "" {
+			t.Fatalf("iter %d: expected working thought micro-bubble to appear", i)
+		}
+		if body == prevBody {
+			t.Fatalf("iter %d: working thought bubble repeated %q consecutively", i, body)
+		}
+		prevBody = body
+	}
+
+	// Inbox open suppresses working micro-bubbles cleanly.
+	p.mu.Lock()
+	p.bubble = BubbleState{}
+	p.inboxOpen = true
+	p.nextWorkBubbleAt = time.Now().Add(-time.Second)
+	p.mu.Unlock()
+	p.maybeTriggerWorkingBubble(time.Now())
+	p.mu.RLock()
+	if p.bubble.Visible {
+		t.Fatalf("working thought bubble should not appear while session inbox popover is open")
+	}
+	p.mu.RUnlock()
+}

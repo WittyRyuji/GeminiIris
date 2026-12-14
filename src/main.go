@@ -73,6 +73,9 @@ func runHookCLI(hookEvent, dataDir string) {
 }
 
 func forwardHook(hookEvent string, payload HookPayload, dataDir string) {
+	if payload.ConversationID == "" {
+		payload.ConversationID = os.Getenv("ANTIGRAVITY_CONVERSATION_ID")
+	}
 	infoBytes, err := os.ReadFile(filepath.Join(dataDir, "server.json"))
 	if err != nil {
 		return
@@ -82,8 +85,10 @@ func forwardHook(hookEvent string, payload HookPayload, dataDir string) {
 		return
 	}
 	body, err := json.Marshal(map[string]any{
-		"event":   hookEvent,
-		"payload": payload,
+		"event":     hookEvent,
+		"payload":   payload,
+		"lsAddr":    os.Getenv("ANTIGRAVITY_LS_ADDRESS"),
+		"csrfToken": os.Getenv("ANTIGRAVITY_CSRF_TOKEN"),
 	})
 	if err != nil {
 		return

@@ -8,8 +8,11 @@ import (
 	_ "image/png"
 	"math"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
+	"time"
+	"unicode/utf16"
 	"unsafe"
 )
 
@@ -17,6 +20,10 @@ var (
 	modKernel32                 = syscall.NewLazyDLL("kernel32.dll")
 	modShell32                  = syscall.NewLazyDLL("shell32.dll")
 	procGetModuleHandleW        = modKernel32.NewProc("GetModuleHandleW")
+	procGetCurrentThreadId      = modKernel32.NewProc("GetCurrentThreadId")
+	procOpenProcess             = modKernel32.NewProc("OpenProcess")
+	procCloseHandle             = modKernel32.NewProc("CloseHandle")
+	procQueryFullProcImgNameW   = modKernel32.NewProc("QueryFullProcessImageNameW")
 	procGlobalAlloc             = modKernel32.NewProc("GlobalAlloc")
 	procGlobalLock              = modKernel32.NewProc("GlobalLock")
 	procGlobalUnlock            = modKernel32.NewProc("GlobalUnlock")
@@ -28,6 +35,12 @@ var (
 	procDefWindowProcW          = modUser32.NewProc("DefWindowProcW")
 	procShowWindow              = modUser32.NewProc("ShowWindow")
 	procSetForegroundWindow     = modUser32.NewProc("SetForegroundWindow")
+	procBringWindowToTop        = modUser32.NewProc("BringWindowToTop")
+	procAttachThreadInput       = modUser32.NewProc("AttachThreadInput")
+	procAllowSetForegroundWin   = modUser32.NewProc("AllowSetForegroundWindow")
+	procGetForegroundWindowWin  = modUser32.NewProc("GetForegroundWindow")
+	procIsWindowVisibleWin      = modUser32.NewProc("IsWindowVisible")
+	procSendInput               = modUser32.NewProc("SendInput")
 	procGetMessageW             = modUser32.NewProc("GetMessageW")
 	procTranslateMessage        = modUser32.NewProc("TranslateMessage")
 	procDispatchMessageW        = modUser32.NewProc("DispatchMessageW")
@@ -55,6 +68,7 @@ var (
 	procSetClipboardData        = modUser32.NewProc("SetClipboardData")
 	procCloseClipboard          = modUser32.NewProc("CloseClipboard")
 	procShellNotifyIconW        = modShell32.NewProc("Shell_NotifyIconW")
+	procShellExecuteW           = modShell32.NewProc("ShellExecuteW")
 	procDwmSetWindowAttr        = modDwmapi.NewProc("DwmSetWindowAttribute")
 	procCreateCompatibleDC      = modGdi32.NewProc("CreateCompatibleDC")
 	procDeleteDC                = modGdi32.NewProc("DeleteDC")
@@ -249,6 +263,238 @@ func enablePerMonitorDPIv2() float64 {
 func loadStandardCursor(id uintptr) uintptr {
 	h, _, _ := procLoadCursorW.Call(0, id)
 	return h
+}
+
+func openExternalURI(uri string) bool {
+	if uri == "" {
+		return false
+	}
+	verb, err := syscall.UTF16PtrFromString("open")
+	if err != nil {
+		return false
+	}
+	target, err := syscall.UTF16PtrFromString(uri)
+	if err != nil {
+		return false
+	}
+	ret, _, _ := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(target)), 0, 0, 1)
+	return ret > 32
+}
+
+func processImageNameForPID(pid uint32) string {
+	const processQueryLimitedInfo = 0x1000
+	h, _, _ := procOpenProcess.Call(processQueryLimitedInfo, 0, uintptr(pid))
+	if h == 0 {
+		return ""
+	}
+	defer procCloseHandle.Call(h)
+	var buf [512]uint16
+	sz := uint32(len(buf))
+	ok, _, _ := procQueryFullProcImgNameW.Call(h, 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&sz)))
+	if ok == 0 || sz == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(buf[:sz])
+}
+
+func windowTitleW(hwnd uintptr) string {
+	var buf [256]uint16
+	n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if n == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(buf[:n])
+}
+
+// winKeyboardInput matches Win32 INPUT (with KEYBDINPUT union) on amd64: exact size = 40 bytes.
+type winKeyboardInput struct {
+	Type      uint32
+	_         uint32
+	WVk       uint16
+	WScan     uint16
+	DwFlags   uint32
+	Time      uint32
+	_         uint32
+	ExtraInfo uintptr
+	_         [8]byte // union padding to match MOUSEINPUT (32 bytes payload -> 40 bytes total)
+}
+
+func sendKeyInputs(inputs []winKeyboardInput) {
+	if len(inputs) == 0 {
+		return
+	}
+	procSendInput.Call(uintptr(len(inputs)), uintptr(unsafe.Pointer(&inputs[0])), unsafe.Sizeof(inputs[0]))
+}
+
+func sendVirtualKeyChord(modVK, keyVK uint16) {
+	const (
+		inputKeyboard = 1
+		keyeventfUp   = 0x0002
+	)
+	var seq []winKeyboardInput
+	if modVK != 0 {
+		seq = append(seq, winKeyboardInput{Type: inputKeyboard, WVk: modVK})
+	}
+	seq = append(seq,
+		winKeyboardInput{Type: inputKeyboard, WVk: keyVK},
+		winKeyboardInput{Type: inputKeyboard, WVk: keyVK, DwFlags: keyeventfUp},
+	)
+	if modVK != 0 {
+		seq = append(seq, winKeyboardInput{Type: inputKeyboard, WVk: modVK, DwFlags: keyeventfUp})
+	}
+	sendKeyInputs(seq)
+}
+
+func sendUnicodeText(text string) {
+	const (
+		inputKeyboard    = 1
+		keyeventfKeyUp   = 0x0002
+		keyeventfUnicode = 0x0004
+	)
+	units := utf16.Encode([]rune(text))
+	if len(units) == 0 {
+		return
+	}
+	seq := make([]winKeyboardInput, 0, len(units)*2)
+	for _, u := range units {
+		seq = append(seq,
+			winKeyboardInput{Type: inputKeyboard, WScan: u, DwFlags: keyeventfUnicode},
+			winKeyboardInput{Type: inputKeyboard, WScan: u, DwFlags: keyeventfUnicode | keyeventfKeyUp},
+		)
+	}
+	sendKeyInputs(seq)
+}
+
+func bringWindowToForeground(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	const swRestore = 9
+	const swShow = 5
+	const vkMenu = 0x12
+	ico, _, _ := procIsIconic.Call(hwnd)
+	if ico != 0 {
+		procShowWindow.Call(hwnd, swRestore)
+	} else {
+		procShowWindow.Call(hwnd, swShow)
+	}
+	fgHwnd, _, _ := procGetForegroundWindowWin.Call()
+	if fgHwnd == hwnd {
+		return true
+	}
+	curTid, _, _ := procGetCurrentThreadId.Call()
+	var fgPid uint32
+	fgTid, _, _ := procGetWindowThreadPID.Call(fgHwnd, uintptr(unsafe.Pointer(&fgPid)))
+	var targetPid uint32
+	targetTid, _, _ := procGetWindowThreadPID.Call(hwnd, uintptr(unsafe.Pointer(&targetPid)))
+
+	if fgTid != 0 && fgTid != curTid {
+		procAttachThreadInput.Call(curTid, fgTid, 1)
+		defer procAttachThreadInput.Call(curTid, fgTid, 0)
+	}
+	if targetTid != 0 && targetTid != curTid && targetTid != fgTid {
+		procAttachThreadInput.Call(curTid, targetTid, 1)
+		defer procAttachThreadInput.Call(curTid, targetTid, 0)
+	}
+	procAllowSetForegroundWin.Call(uintptr(targetPid))
+	procBringWindowToTop.Call(hwnd)
+	procSetForegroundWindow.Call(hwnd)
+
+	fgNow, _, _ := procGetForegroundWindowWin.Call()
+	if fgNow != hwnd {
+		// Standard Win32 fallback when called from WS_EX_NOACTIVATE: brief Alt tap releases foreground lock.
+		sendVirtualKeyChord(0, vkMenu)
+		time.Sleep(20 * time.Millisecond)
+		procBringWindowToTop.Call(hwnd)
+		procSetForegroundWindow.Call(hwnd)
+		fgNow, _, _ = procGetForegroundWindowWin.Call()
+	}
+	return fgNow == hwnd
+}
+
+// focusAntigravityAndJump brings the Antigravity desktop window cleanly to the foreground and,
+// if Antigravity is currently viewing a different conversation, switches directly to `title`
+// via Antigravity's official Ctrl+K conversation search palette (without touching the clipboard).
+func focusAntigravityAndJump(convID, title string) {
+	cleanTitle := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(title), "…"))
+	if cleanTitle == "新对话" || cleanTitle == "当前对话" || strings.HasPrefix(cleanTitle, "对话 #") {
+		cleanTitle = ""
+	}
+
+	var exactHwnd, anyAgHwnd uintptr
+	wantLower := strings.ToLower(cleanTitle)
+
+	cb := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+		vis, _, _ := procIsWindowVisibleWin.Call(hwnd)
+		if vis == 0 {
+			return 1
+		}
+		var pid uint32
+		procGetWindowThreadPID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+		if pid == 0 {
+			return 1
+		}
+		img := strings.ToLower(processImageNameForPID(pid))
+		if !strings.HasSuffix(img, `\antigravity.exe`) {
+			return 1
+		}
+		wt := windowTitleW(hwnd)
+		if wt == "" {
+			return 1
+		}
+		if anyAgHwnd == 0 {
+			anyAgHwnd = hwnd
+		}
+		if wantLower != "" && strings.Contains(strings.ToLower(wt), wantLower) {
+			exactHwnd = hwnd
+			return 0
+		}
+		return 1
+	})
+	procEnumWindows.Call(cb, 0)
+
+	target := exactHwnd
+	if target == 0 {
+		target = anyAgHwnd
+	}
+	if target == 0 {
+		if convID != "" && convID != "_default" {
+			openExternalURI("antigravity://conversation/" + convID)
+		}
+		return
+	}
+
+	if !bringWindowToForeground(target) {
+		return
+	}
+	// If Antigravity is already displaying the target conversation, no switcher input needed!
+	if exactHwnd != 0 || cleanTitle == "" {
+		return
+	}
+
+	// Verify Antigravity still owns foreground before every step so no key ever leaks elsewhere.
+	const (
+		vkControl = 0x11
+		vkKeyK    = 0x4B
+		vkReturn  = 0x0D
+	)
+	time.Sleep(80 * time.Millisecond)
+	if fg, _, _ := procGetForegroundWindowWin.Call(); fg != target {
+		return
+	}
+	sendVirtualKeyChord(vkControl, vkKeyK)
+
+	time.Sleep(180 * time.Millisecond)
+	if fg, _, _ := procGetForegroundWindowWin.Call(); fg != target {
+		return
+	}
+	sendUnicodeText(cleanTitle)
+
+	time.Sleep(240 * time.Millisecond)
+	if fg, _, _ := procGetForegroundWindowWin.Call(); fg != target {
+		return
+	}
+	sendVirtualKeyChord(0, vkReturn)
 }
 
 func setClipboardTextW(text string) {

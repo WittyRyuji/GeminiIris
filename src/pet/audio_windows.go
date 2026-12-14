@@ -180,6 +180,34 @@ func (a *AudioPlayer) HandleState(state string, volume int, playGerman bool) (zh
 	return zhKey, deKey
 }
 
+// PlayBackgroundCue plays a one-shot audio cue for a background conversation completion/error
+// without disturbing active state deduplication.
+func (a *AudioPlayer) PlayBackgroundCue(state string, volume int, playGerman bool) (zhKey, deKey string) {
+	masterGain := volumeToGain(volume)
+	if masterGain <= 0.001 {
+		return "", ""
+	}
+	if state != "done" && state != "error" && state != "asking" {
+		return "", ""
+	}
+	a.mu.Lock()
+	a.lastIdleSighAt = time.Now()
+	zhKey = a.pickVariantKeyLocked("zh_v2_" + state)
+	if playGerman {
+		deKey = a.pickVariantKeyLocked("de_" + state)
+	}
+	a.mu.Unlock()
+
+	steps := []cueStep{
+		{key: zhKey, gain: masterGain * 0.88},
+	}
+	if playGerman && deKey != "" {
+		steps = append(steps, cueStep{key: deKey, gain: masterGain * 0.56, delayBefore: 220 * time.Millisecond})
+	}
+	go a.playSequence(steps)
+	return zhKey, deKey
+}
+
 type cueStep struct {
 	key         string
 	gain        float64

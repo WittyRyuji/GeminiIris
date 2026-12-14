@@ -75,6 +75,7 @@ func startLocalServerWithAddr(hub *CompanionHub, pluginRoot, dataDir, addr strin
 	mux.HandleFunc("/manifest", ls.handleManifest)
 	mux.HandleFunc("/events", ls.handleSSE)
 	mux.HandleFunc("/hook", ls.handleHook)
+	mux.HandleFunc("/sessions/read", ls.handleSessionsRead)
 	mux.HandleFunc("/pet", ls.handlePetHTML)
 	mux.HandleFunc("/pet/open", ls.handlePetOpen)
 	mux.HandleFunc("/pet/drag", ls.handlePetDrag)
@@ -91,6 +92,7 @@ func startLocalServerWithAddr(hub *CompanionHub, pluginRoot, dataDir, addr strin
 		_ = ln.Close()
 		return nil, err
 	}
+	hub.StartReconciler(5 * time.Second)
 	go func() {
 		_ = ls.httpSrv.Serve(ln)
 	}()
@@ -112,6 +114,7 @@ func (ls *LocalServer) OpenPet() error {
 // Close shuts down the HTTP server and removes server.json if owned by this process.
 // Close 关闭本地 HTTP 服务并清理归属本进程的 server.json。
 func (ls *LocalServer) Close() {
+	ls.hub.Close()
 	_ = ls.httpSrv.Close()
 	if ls.dataDir != "" {
 		infoPath := filepath.Join(ls.dataDir, "server.json")
@@ -235,18 +238,40 @@ func (ls *LocalServer) handleHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Event   string      `json:"event"`
-		Payload HookPayload `json:"payload"`
+		Event     string      `json:"event"`
+		Payload   HookPayload `json:"payload"`
+		LSAddr    string      `json:"lsAddr,omitempty"`
+		CSRFToken string      `json:"csrfToken,omitempty"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid payload"})
 		return
+	}
+	if req.LSAddr != "" && req.CSRFToken != "" {
+		ls.hub.SetAntigravityLS(req.LSAddr, req.CSRFToken)
+		targetConv, _ := canonicalConvKey(req.Payload)
+		if targetConv != "" && targetConv != "_default" {
+			ls.hub.ResolveConversationTitleAsync(targetConv, req.LSAddr, req.CSRFToken)
+		}
 	}
 	ev, changed := ls.hub.ApplyHook(req.Event, req.Payload)
 	if !changed {
 		writeJSON(w, http.StatusOK, map[string]any{"ignored": true, "state": ev.State})
 		return
 	}
+	writeJSON(w, http.StatusOK, ev)
+}
+
+func (ls *LocalServer) handleSessionsRead(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ConversationID string `json:"conversationId"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req)
+	ev := ls.hub.MarkRead(req.ConversationID)
 	writeJSON(w, http.StatusOK, ev)
 }
 

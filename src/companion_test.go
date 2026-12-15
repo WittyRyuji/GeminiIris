@@ -471,3 +471,52 @@ func TestSubagentRollupAndReconcilerCuresZombieWorking(t *testing.T) {
 		t.Fatalf("expected real pbtxt title 'Gemini Iris', got %+v", u)
 	}
 }
+
+func TestNewSessionFallbackTitleUpgradesToAuthoritativeLS(t *testing.T) {
+	// Simulate a brand-new session whose first PreInvocation falls back to workspace folder
+	// (no pbtxt yet), and later LS returns the generated authoritative annotations.title.
+	var returnAuth bool
+	mockLS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/product.v1.ConversationService/GetConversation" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if !returnAuth {
+			_, _ = w.Write([]byte(`{"id":"conv-new-1","annotations":{"title":""},"state":{"summary":"帮我修个bug","runState":"RUN_STATE_RUNNING"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"conv-new-1","annotations":{"title":"MCP Iris Session Switching Bug"},"state":{"summary":"帮我修个bug","runState":"RUN_STATE_IDLE"}}`))
+	}))
+	defer mockLS.Close()
+
+	lsAddr := strings.TrimPrefix(mockLS.URL, "http://")
+	hub := NewCompanionHub(t.TempDir(), t.TempDir())
+	hub.doneDebounceIn = 10 * time.Millisecond
+
+	// 1. PreInvocation with workspace fallback (no pbtxt yet).
+	_, _ = hub.ApplyHook("PreInvocation", HookPayload{
+		ConversationID: "conv-new-1",
+		WorkspacePaths: []string{`D:\Development\AgentAvatarFramework`},
+	})
+	hub.ResolveConversationTitleAsync("conv-new-1", lsAddr, "csrf-1")
+	time.Sleep(50 * time.Millisecond)
+
+	hub.mu.RLock()
+	if s := hub.sessions["conv-new-1"]; s == nil || s.titleAuthoritative {
+		t.Fatalf("expected non-authoritative fallback title initially, got %+v", s)
+	}
+	hub.mu.RUnlock()
+
+	// 2. Now LS has generated the real AI title; ResolveConversationTitleAsync must NOT be locked out!
+	returnAuth = true
+	_, _ = hub.ApplyHook("Stop", HookPayload{ConversationID: "conv-new-1", FullyIdle: true})
+	time.Sleep(40 * time.Millisecond)
+	hub.ResolveConversationTitleAsync("conv-new-1", lsAddr, "csrf-1")
+	time.Sleep(60 * time.Millisecond)
+
+	u := hub.Current().Unread
+	want := truncateDetail("MCP Iris Session Switching Bug", 28)
+	if len(u) != 1 || u[0].Title != want {
+		t.Fatalf("expected upgraded authoritative title %q, got %+v", want, u)
+	}
+}

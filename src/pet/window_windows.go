@@ -27,6 +27,7 @@ var (
 	procGlobalAlloc             = modKernel32.NewProc("GlobalAlloc")
 	procGlobalLock              = modKernel32.NewProc("GlobalLock")
 	procGlobalUnlock            = modKernel32.NewProc("GlobalUnlock")
+	procGlobalSize              = modKernel32.NewProc("GlobalSize")
 	procSetProcessDpiAwareCtx   = modUser32.NewProc("SetProcessDpiAwarenessContext")
 	procGetDpiForSystem         = modUser32.NewProc("GetDpiForSystem")
 	procRegisterClassExW        = modUser32.NewProc("RegisterClassExW")
@@ -65,8 +66,11 @@ var (
 	procDestroyIcon             = modUser32.NewProc("DestroyIcon")
 	procOpenClipboard           = modUser32.NewProc("OpenClipboard")
 	procEmptyClipboard          = modUser32.NewProc("EmptyClipboard")
+	procGetClipboardData        = modUser32.NewProc("GetClipboardData")
 	procSetClipboardData        = modUser32.NewProc("SetClipboardData")
 	procCloseClipboard          = modUser32.NewProc("CloseClipboard")
+	procEnumClipboardFormats    = modUser32.NewProc("EnumClipboardFormats")
+	procGetClipboardFormatNameW = modUser32.NewProc("GetClipboardFormatNameW")
 	procShellNotifyIconW        = modShell32.NewProc("Shell_NotifyIconW")
 	procShellExecuteW           = modShell32.NewProc("ShellExecuteW")
 	procDwmSetWindowAttr        = modDwmapi.NewProc("DwmSetWindowAttribute")
@@ -435,6 +439,12 @@ func windowTitleMatchesConversation(winTitle, targetTitle string) bool {
 			len([]rune(want)) >= 8 && strings.HasPrefix(convPart, want) {
 			return true
 		}
+		if strings.HasSuffix(convPart, "...") || strings.HasSuffix(convPart, "…") {
+			convStem := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(convPart, "..."), "…"))
+			if len([]rune(convStem)) >= 8 && (strings.HasPrefix(want, convStem) || strings.HasPrefix(convStem, want)) {
+				return true
+			}
+		}
 		return false
 	}
 	if strings.HasSuffix(wt, "...") || strings.HasSuffix(wt, "…") {
@@ -503,8 +513,21 @@ func focusAntigravityAndJump(ui *NativePetWindow, petHwnd uintptr, petPinned boo
 	if !bringWindowToForeground(target) {
 		return
 	}
-	// If Antigravity is already displaying the target conversation, no switcher input needed!
-	if exactHwnd != 0 || cleanTitle == "" {
+	// If Antigravity is already displaying the target conversation, no switch needed!
+	if exactHwnd != 0 {
+		return
+	}
+
+	// Tier 1 (Primary): Direct pure-Go UI Automation hyperlink invocation matched by exact
+	// conversation UUID (/c/<convID>) or link name. ~35ms total, 100% deterministic, zero
+	// keystrokes, zero clipboard touch, zero Ctrl+K flicker, works even before AI title loads.
+	if invokeConversationLinkUIA(target, convID, title) {
+		return
+	}
+
+	// Tier 2 (Fallback when sidebar is collapsed or conversation is not listed in sidebar):
+	// Ctrl+K search palette with atomic clipboard paste + debounce + title verification.
+	if cleanTitle == "" {
 		return
 	}
 
@@ -514,45 +537,235 @@ func focusAntigravityAndJump(ui *NativePetWindow, petHwnd uintptr, petPinned boo
 	}
 
 	// Capture & show a click-through, non-activating freeze snapshot over Antigravity
-	// (strict 450ms watchdog ceiling; PrintWindow ~30ms also settles foreground focus).
-	closeFreeze := showWindowFreezeOverlay(ui, target, petHwnd, petPinned, 450*time.Millisecond)
+	// (watchdog ceiling covers primary Ctrl+K paste + optional self-healing retry;
+	// defer closeFreeze() dissolves immediately once the target window title appears).
+	closeFreeze := showWindowFreezeOverlay(ui, target, petHwnd, petPinned, 1400*time.Millisecond)
 	defer closeFreeze()
 
 	// Verify Antigravity still owns foreground before every step so no key ever leaks elsewhere.
 	const (
 		vkControl = 0x11
+		vkKeyA    = 0x41
 		vkKeyK    = 0x4B
+		vkKeyV    = 0x56
 		vkReturn  = 0x0D
 	)
-	if fg, _, _ := procGetForegroundWindowWin.Call(); fg != target {
-		return
-	}
-	sendVirtualKeyChord(vkControl, vkKeyK)
 
-	// Reliable filter-debounce timings (~330ms total including 45ms crossfade, strictly <500ms),
-	// preventing Enter from firing before Ctrl+K finishes filtering long titles.
-	afterPalette := 85 * time.Millisecond
-	afterType := 115 * time.Millisecond
+	// Snapshot the user's clipboard and inject cleanTitle via Ctrl+A + Ctrl+V instead of
+	// per-character SendInput. Atomic paste clears any residual text, avoids resetting the
+	// search debounce on every character, and never interleaves with concurrent typing/IME.
+	clipSnap := snapshotClipboard()
+	pastedViaClip := setClipboardTextRetry(cleanTitle)
+	if pastedViaClip {
+		defer restoreClipboardSnapshot(clipSnap)
+	}
+
+	trySwitch := func(afterPalette, afterPaste, pollMax time.Duration) bool {
+		if fg, _, _ := procGetForegroundWindowWin.Call(); fg != target {
+			return false
+		}
+		sendVirtualKeyChord(vkControl, vkKeyK)
+
+		time.Sleep(afterPalette)
+		if fg, _, _ := procGetForegroundWindowWin.Call(); fg != target {
+			return false
+		}
+		if pastedViaClip {
+			sendVirtualKeyChord(vkControl, vkKeyA)
+			time.Sleep(15 * time.Millisecond)
+			if fg, _, _ := procGetForegroundWindowWin.Call(); fg != target {
+				return false
+			}
+			sendVirtualKeyChord(vkControl, vkKeyV)
+		} else {
+			sendUnicodeText(cleanTitle)
+		}
+
+		// Antigravity's Ctrl+K conversation search uses a ~250-300ms filter debounce;
+		// waiting >=330ms guarantees the filtered target item is ranked #1 before Enter.
+		time.Sleep(afterPaste)
+		if fg, _, _ := procGetForegroundWindowWin.Call(); fg != target {
+			return false
+		}
+		sendVirtualKeyChord(0, vkReturn)
+
+		deadline := time.Now().Add(pollMax)
+		for time.Now().Before(deadline) {
+			time.Sleep(15 * time.Millisecond)
+			if windowTitleMatchesConversation(windowTitleW(target), title) {
+				return true
+			}
+		}
+		return windowTitleMatchesConversation(windowTitleW(target), title)
+	}
+
+	afterPalette := 95 * time.Millisecond
+	afterPaste := 330 * time.Millisecond
 	if !wasFG {
-		afterPalette = 100 * time.Millisecond
-		afterType = 130 * time.Millisecond
+		afterPalette = 115 * time.Millisecond
+		afterPaste = 350 * time.Millisecond
 	}
 
-	time.Sleep(afterPalette)
-	if fg, _, _ := procGetForegroundWindowWin.Call(); fg != target {
+	switched := trySwitch(afterPalette, afterPaste, 240*time.Millisecond)
+	if !switched {
+		// One conservative self-healing retry if Electron hit a transient GC/load spike.
+		if fg, _, _ := procGetForegroundWindowWin.Call(); fg == target && !windowTitleMatchesConversation(windowTitleW(target), title) {
+			if pastedViaClip {
+				_ = setClipboardTextRetry(cleanTitle)
+			}
+			switched = trySwitch(140*time.Millisecond, 420*time.Millisecond, 260*time.Millisecond)
+		}
+	}
+
+	if switched {
+		// Brief settle for target chat paint before smooth 45ms cross-dissolve.
+		time.Sleep(20 * time.Millisecond)
+	} else {
+		settle := computePostEnterSettle(time.Since(tStart), 55*time.Millisecond, 25*time.Millisecond, 900*time.Millisecond)
+		time.Sleep(settle)
+	}
+}
+
+type savedClipboardItem struct {
+	format uint32
+	data   []byte
+}
+
+type clipboardSnapshot struct {
+	ok    bool
+	items []savedClipboardItem
+}
+
+func isSafeHGlobalClipboardFormat(format uint32) bool {
+	const (
+		cfText        = 1
+		cfOEMText     = 7
+		cfDIB         = 8
+		cfUnicodeText = 13
+		cfHDROP       = 15
+		cfDIBV5       = 17
+	)
+	switch format {
+	case cfText, cfOEMText, cfDIB, cfUnicodeText, cfHDROP, cfDIBV5:
+		return true
+	}
+	if format < 0xC000 {
+		return false
+	}
+	var nameBuf [128]uint16
+	n, _, _ := procGetClipboardFormatNameW.Call(uintptr(format), uintptr(unsafe.Pointer(&nameBuf[0])), uintptr(len(nameBuf)))
+	if n == 0 {
+		return false
+	}
+	switch strings.ToLower(syscall.UTF16ToString(nameBuf[:n])) {
+	case "html format", "rich text format", "png", "text/html", "uniformresourcelocatorw":
+		return true
+	}
+	return false
+}
+
+func openClipboardWithRetry() bool {
+	for i := 0; i < 6; i++ {
+		if r, _, _ := procOpenClipboard.Call(0); r != 0 {
+			return true
+		}
+		time.Sleep(8 * time.Millisecond)
+	}
+	return false
+}
+
+func snapshotClipboard() clipboardSnapshot {
+	if !openClipboardWithRetry() {
+		return clipboardSnapshot{}
+	}
+	defer procCloseClipboard.Call()
+
+	const maxTotalBytes = 32 * 1024 * 1024
+	var total int
+	var items []savedClipboardItem
+	var fmtID uintptr
+	for {
+		fmtID, _, _ = procEnumClipboardFormats.Call(fmtID)
+		if fmtID == 0 {
+			break
+		}
+		f := uint32(fmtID)
+		if !isSafeHGlobalClipboardFormat(f) {
+			continue
+		}
+		h, _, _ := procGetClipboardData.Call(fmtID)
+		if h == 0 {
+			continue
+		}
+		sz, _, _ := procGlobalSize.Call(h)
+		if sz == 0 || total+int(sz) > maxTotalBytes {
+			continue
+		}
+		ptr, _, _ := procGlobalLock.Call(h)
+		if ptr == 0 {
+			continue
+		}
+		cp := make([]byte, int(sz))
+		copy(cp, unsafe.Slice((*byte)(ptrFromUintptr(ptr)), int(sz)))
+		procGlobalUnlock.Call(h)
+		items = append(items, savedClipboardItem{format: f, data: cp})
+		total += int(sz)
+	}
+	return clipboardSnapshot{ok: true, items: items}
+}
+
+func restoreClipboardSnapshot(snap clipboardSnapshot) {
+	if !snap.ok {
 		return
 	}
-	sendUnicodeText(cleanTitle)
-
-	time.Sleep(afterType)
-	if fg, _, _ := procGetForegroundWindowWin.Call(); fg != target {
+	if !openClipboardWithRetry() {
 		return
 	}
-	sendVirtualKeyChord(0, vkReturn)
+	defer procCloseClipboard.Call()
+	procEmptyClipboard.Call()
+	for _, it := range snap.items {
+		if len(it.data) == 0 {
+			continue
+		}
+		hMem, _, _ := procGlobalAlloc.Call(gmemMoveable, uintptr(len(it.data)))
+		if hMem == 0 {
+			continue
+		}
+		ptr, _, _ := procGlobalLock.Call(hMem)
+		if ptr == 0 {
+			continue
+		}
+		copy(unsafe.Slice((*byte)(ptrFromUintptr(ptr)), len(it.data)), it.data)
+		procGlobalUnlock.Call(hMem)
+		procSetClipboardData.Call(uintptr(it.format), hMem)
+	}
+}
 
-	// Brief settle for Ctrl+K modal unmount + target chat paint, then smooth 45ms cross-dissolve.
-	settle := computePostEnterSettle(time.Since(tStart), 55*time.Millisecond, 25*time.Millisecond, 360*time.Millisecond)
-	time.Sleep(settle)
+func setClipboardTextRetry(text string) bool {
+	u16, err := syscall.UTF16FromString(text)
+	if err != nil || len(u16) == 0 {
+		return false
+	}
+	if !openClipboardWithRetry() {
+		return false
+	}
+	defer procCloseClipboard.Call()
+	procEmptyClipboard.Call()
+
+	byteLen := uintptr(len(u16) * 2)
+	hMem, _, _ := procGlobalAlloc.Call(gmemMoveable, byteLen)
+	if hMem == 0 {
+		return false
+	}
+	ptr, _, _ := procGlobalLock.Call(hMem)
+	if ptr == 0 {
+		return false
+	}
+	dst := unsafe.Slice((*uint16)(ptrFromUintptr(ptr)), len(u16))
+	copy(dst, u16)
+	procGlobalUnlock.Call(hMem)
+	ret, _, _ := procSetClipboardData.Call(cfUnicodeText, hMem)
+	return ret != 0
 }
 
 func setClipboardTextW(text string) {

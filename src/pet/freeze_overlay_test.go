@@ -122,10 +122,79 @@ func TestWindowTitleMatchesConversation(t *testing.T) {
 		{"Gemini Iris - WittyWorkGo...", "Code Localization And Error…", false},
 		{"Antigravity", "Gemini Iris", false},
 		{"中文特别长的对话标题截断测试...", "中文特别长的对话标题截断测试完整版…", true},
+		{"MCP Iris Session Switchin... - A...", "MCP Iris Session Switching …", true},
 	}
 	for _, tc := range cases {
 		if got := windowTitleMatchesConversation(tc.winTitle, tc.targetTitle); got != tc.want {
 			t.Errorf("windowTitleMatchesConversation(%q, %q) = %v, want %v", tc.winTitle, tc.targetTitle, got, tc.want)
 		}
+	}
+}
+
+func TestClipboardSnapshotRestoreRoundTrip(t *testing.T) {
+	orig := snapshotClipboard()
+	defer restoreClipboardSnapshot(orig)
+
+	const marker = "IrisClipboardRoundTrip测试_12345"
+	if !setClipboardTextRetry(marker) {
+		t.Skip("clipboard unavailable in headless/locked test session")
+	}
+	snap := snapshotClipboard()
+	if !snap.ok || len(snap.items) == 0 {
+		t.Fatalf("expected non-empty clipboard snapshot, got %+v", snap)
+	}
+	if !setClipboardTextRetry("temporary-jump-query") {
+		t.Fatal("failed to write temporary clipboard text")
+	}
+	restoreClipboardSnapshot(snap)
+
+	after := snapshotClipboard()
+	if !after.ok || len(after.items) == 0 {
+		t.Fatalf("expected restored clipboard snapshot, got %+v", after)
+	}
+	var found bool
+	for _, it := range after.items {
+		if it.format == cfUnicodeText && len(it.data) >= 2 {
+			u16 := make([]uint16, len(it.data)/2)
+			for i := range u16 {
+				u16[i] = uint16(it.data[2*i]) | uint16(it.data[2*i+1])<<8
+			}
+			// strip trailing NUL
+			for len(u16) > 0 && u16[len(u16)-1] == 0 {
+				u16 = u16[:len(u16)-1]
+			}
+			if string(utf16DecodeTest(u16)) == marker {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("restored clipboard did not contain marker %q", marker)
+	}
+}
+
+func utf16DecodeTest(u []uint16) []rune {
+	out := make([]rune, 0, len(u))
+	for _, c := range u {
+		out = append(out, rune(c))
+	}
+	return out
+}
+
+func TestUIAConversationMatchingHelpers(t *testing.T) {
+	if !uiaURLMatchesSuffix("http://127.0.0.1:55729/c/c6fc379a-aa8f-4e77-89e4-951c35e84766", "/c/c6fc379a-aa8f-4e77-89e4-951c35e84766") {
+		t.Fatal("expected exact UUID suffix match")
+	}
+	if !uiaURLMatchesSuffix("http://127.0.0.1:55729/c/abc123?tab=1", "/c/abc123") {
+		t.Fatal("expected UUID match with query string")
+	}
+	if uiaURLMatchesSuffix("http://127.0.0.1:55729/c/abc12345", "/c/abc123") {
+		t.Fatal("must not prefix-match a different UUID")
+	}
+	if !uiaLinkNameMatchesTitle("MCP Iris Session Switching Bug", "MCP Iris Session Switching …") {
+		t.Fatal("expected truncated title prefix match against full UIA link name")
+	}
+	if uiaLinkNameMatchesTitle("Gemini Iris", "Gemini Iris 2") {
+		t.Fatal("must not match distinct titles")
 	}
 }

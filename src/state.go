@@ -55,16 +55,17 @@ type StateEvent struct {
 }
 
 type sessionEntry struct {
-	id          string
-	title       string
-	state       CompanionState // live execution state
-	unread      bool
-	unreadState CompanionState // orthogonal badge state ("error" | "asking" | "done"); only cleared on read/new user turn
-	detail      string
-	question    string
-	options     []string
-	updatedAt   int64
-	resolving   bool
+	id                 string
+	title              string
+	titleAuthoritative bool // true only once resolved from pbtxt title or LS annotations.title
+	state              CompanionState // live execution state
+	unread             bool
+	unreadState        CompanionState // orthogonal badge state ("error" | "asking" | "done"); only cleared on read/new user turn
+	detail             string
+	question           string
+	options            []string
+	updatedAt          int64
+	resolving          bool
 }
 
 // UserPrefs stores companion playback preferences persisted in PLUGIN_DATA.
@@ -244,8 +245,10 @@ func (h *CompanionHub) reconcileActiveSessionsOnce(grace time.Duration) {
 			continue
 		}
 
-		// Update cached title opportunistically.
-		resolvedTitle := strings.TrimSpace(parsed.Annotations.Title)
+		// Update cached title opportunistically; prefer authoritative annotations.title over summary fallback.
+		authTitle := strings.TrimSpace(parsed.Annotations.Title)
+		resolvedTitle := authTitle
+		isAuth := authTitle != ""
 		if resolvedTitle == "" {
 			resolvedTitle = strings.TrimSpace(parsed.State.Summary)
 		}
@@ -256,8 +259,11 @@ func (h *CompanionHub) reconcileActiveSessionsOnce(grace time.Duration) {
 		if parsed.State.RunState != "RUN_STATE_IDLE" {
 			if resolvedTitle != "" {
 				h.mu.Lock()
-				if s, ok := h.sessions[id]; ok {
+				if s, ok := h.sessions[id]; ok && (isAuth || !s.titleAuthoritative) {
 					s.title = resolvedTitle
+					if isAuth {
+						s.titleAuthoritative = true
+					}
 				}
 				h.mu.Unlock()
 			}
@@ -274,8 +280,11 @@ func (h *CompanionHub) reconcileActiveSessionsOnce(grace time.Duration) {
 		delete(h.activeConvs, id)
 		h.cancelPendingDoneLocked(id)
 		s := h.ensureSessionLocked(id)
-		if resolvedTitle != "" {
+		if resolvedTitle != "" && (isAuth || !s.titleAuthoritative) {
 			s.title = resolvedTitle
+			if isAuth {
+				s.titleAuthoritative = true
+			}
 		}
 		if isSubagent {
 			// Subagents never spawn standalone unread badges.
@@ -533,9 +542,10 @@ func (h *CompanionHub) refreshSessionTitleLocked(s *sessionEntry, payload HookPa
 	// 1. Authoritative local Antigravity annotation title (instant <0.1ms, works even in Hooks without LS env!).
 	if t := readConversationTitleFromPbtxt(appDir, s.id); t != "" {
 		s.title = t
+		s.titleAuthoritative = true
 		return
 	}
-	if !isPlaceholderTitle(s.title) {
+	if s.titleAuthoritative || !isPlaceholderTitle(s.title) {
 		return
 	}
 	// 2. Fallback: first 18 chars of user's latest prompt in this conversation.
@@ -807,7 +817,7 @@ func (h *CompanionHub) ResolveConversationTitleAsync(convID, lsAddr, csrfToken s
 	}
 	h.mu.Lock()
 	s := h.ensureSessionLocked(id)
-	if s.resolving || !isPlaceholderTitle(s.title) {
+	if s.resolving || s.titleAuthoritative {
 		h.mu.Unlock()
 		return
 	}
@@ -850,7 +860,9 @@ func (h *CompanionHub) ResolveConversationTitleAsync(convID, lsAddr, csrfToken s
 		if json.NewDecoder(resp.Body).Decode(&parsed) != nil {
 			return
 		}
-		title := strings.TrimSpace(parsed.Annotations.Title)
+		authTitle := strings.TrimSpace(parsed.Annotations.Title)
+		title := authTitle
+		isAuth := authTitle != ""
 		if title == "" {
 			title = strings.TrimSpace(parsed.State.Summary)
 		}
@@ -861,11 +873,19 @@ func (h *CompanionHub) ResolveConversationTitleAsync(convID, lsAddr, csrfToken s
 
 		h.mu.Lock()
 		cur, ok := h.sessions[id]
-		if !ok || cur.title == title {
+		if !ok || (!isAuth && cur.titleAuthoritative) {
 			h.mu.Unlock()
 			return
 		}
+		changedTitle := cur.title != title
 		cur.title = title
+		if isAuth {
+			cur.titleAuthoritative = true
+		}
+		if !changedTitle {
+			h.mu.Unlock()
+			return
+		}
 		isUnread := cur.unread
 		curEv := h.current
 		h.mu.Unlock()

@@ -142,8 +142,8 @@ func showWindowFreezeOverlay(ui *NativePetWindow, targetHwnd, petHwnd uintptr, p
 	if ui == nil || ui.HWND() == 0 || targetHwnd == 0 {
 		return noop
 	}
-	if maxLife <= 0 || maxLife > 500*time.Millisecond {
-		maxLife = 490 * time.Millisecond
+	if maxLife <= 0 || maxLife > 1600*time.Millisecond {
+		maxLife = 1200 * time.Millisecond
 	}
 
 	// Cancel any prior freeze overlay before creating a new one.

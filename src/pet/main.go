@@ -2396,7 +2396,15 @@ func (p *PetController) onMouseLeave() {
 func (p *PetController) handleCompanionEvent(ev sseStateEvent) {
 	now := time.Now()
 	p.mu.Lock()
-	if ev.Seq > 0 && ev.Seq <= p.lastStateSeq {
+	// Deduplicate exact replays and stale out-of-order events from the SAME companion server
+	// instance, while ALWAYS accepting events when iris-companion.exe restarts and resets Seq
+	// back to 1 with a newer Timestamp (detached iris-pet survives MCP/Antigravity restarts!).
+	sameInstanceDup := ev.Seq > 0 && ev.Seq == p.lastStateSeq &&
+		(ev.Timestamp == 0 || p.lastStateEv.Timestamp == 0 || ev.Timestamp == p.lastStateEv.Timestamp)
+	staleSameInstance := ev.Seq > 0 && ev.Seq < p.lastStateSeq &&
+		((ev.Timestamp == 0 && p.lastStateEv.Timestamp == 0) ||
+			(ev.Timestamp > 0 && p.lastStateEv.Timestamp > 0 && ev.Timestamp <= p.lastStateEv.Timestamp))
+	if sameInstanceDup || staleSameInstance {
 		p.mu.Unlock()
 		return
 	}

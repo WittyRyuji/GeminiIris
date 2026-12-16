@@ -1,7 +1,7 @@
 {
   "name": "iris-companion",
   "displayName": "GeminiIris Companion",
-  "version": "1.3.3",
+  "version": "1.3.4",
   "description": "Frameless transparent live desktop pet & Antigravity companion for Iris — pure-Go native Win32 + Media Foundation engine (~60 MB RAM, zero WebView2), multi-session overhead status badges (✓/!/?) with inbox popover & jump, Working micro-bubbles, detached persistence across MCP reloads, 0-100% volume slider, and 19-clip bilingual Mandarin/German voice pool.",
   "logo": "assets/logo.jpg",
   "suggestedPrompts": [

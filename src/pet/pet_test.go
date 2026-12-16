@@ -494,3 +494,56 @@ func TestStrollRoamIdlePreservesMemorizedHome(t *testing.T) {
 		t.Fatalf("memorized home drifted after returnHome: got (%d,%d), want (320,410)", hx, hy)
 	}
 }
+
+func TestSSEHandlesCompanionRestartSeqReset(t *testing.T) {
+	tmpDir := t.TempDir()
+	p := newPetController(tmpDir, tmpDir, "http://127.0.0.1:47921", 1.25)
+
+	// 1. Companion server #1 reaches seq=506 with a stale unread session from yesterday.
+	p.handleCompanionEvent(sseStateEvent{
+		Seq:       506,
+		State:     "idle",
+		Reason:    "done_settled",
+		Timestamp: 1797341600000,
+		Unread:    []SessionNotice{{ConversationID: "old-conv", Title: "Old Session", State: "done"}},
+	})
+	p.mu.RLock()
+	if p.lastStateSeq != 506 || len(p.unreadSessions) != 1 {
+		t.Fatalf("unexpected initial state: seq=%d unread=%+v", p.lastStateSeq, p.unreadSessions)
+	}
+	p.mu.RUnlock()
+
+	// 2. Same-instance exact replay (seq=506, same timestamp) is deduplicated.
+	p.handleCompanionEvent(sseStateEvent{
+		Seq:       506,
+		State:     "working",
+		Timestamp: 1797341600000,
+	})
+	p.mu.RLock()
+	if p.serverState != "idle" {
+		t.Fatalf("exact duplicate replay should be ignored, got state=%q", p.serverState)
+	}
+	p.mu.RUnlock()
+
+	// 3. Antigravity restarts iris-companion.exe: seq resets to 1 & 2 with newer timestamps!
+	//    Detached iris-pet MUST accept them and clear stale unread from server #1.
+	p.handleCompanionEvent(sseStateEvent{
+		Seq:       1,
+		State:     "idle",
+		Reason:    "startup",
+		Timestamp: 1797387000000,
+	})
+	p.handleCompanionEvent(sseStateEvent{
+		Seq:            2,
+		State:          "working",
+		Reason:         "thinking",
+		ConversationID: "new-conv",
+		Timestamp:      1797387005000,
+	})
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.lastStateSeq != 2 || p.serverState != "working" || len(p.unreadSessions) != 0 {
+		t.Fatalf("expected pet to resync after companion restart (seq=2 working unread=0), got seq=%d state=%q unread=%+v",
+			p.lastStateSeq, p.serverState, p.unreadSessions)
+	}
+}

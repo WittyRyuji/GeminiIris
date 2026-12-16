@@ -520,3 +520,55 @@ func TestNewSessionFallbackTitleUpgradesToAuthoritativeLS(t *testing.T) {
 		t.Fatalf("expected upgraded authoritative title %q, got %+v", want, u)
 	}
 }
+
+func TestZombieWorkingReapedWithoutLSAndBroadCancelReasons(t *testing.T) {
+	// 1. Broadened cancel/abort/interrupt termination reasons all map to StateIdle.
+	for _, r := range []string{"USER_CANCELED", "USER_CANCELLED", "CANCELLED", "ABORTED", "INTERRUPTED"} {
+		st, reason, _, _, ok := MapHookToState("Stop", HookPayload{TerminationReason: r, FullyIdle: false})
+		if !ok || st != StateIdle || reason != "user_canceled" {
+			t.Fatalf("Stop with TerminationReason=%q should map to StateIdle/user_canceled, got %s/%s ok=%v", r, st, reason, ok)
+		}
+	}
+
+	// 2. Without ANTIGRAVITY_LS_ADDRESS / CSRF token, local TTL reaper clears dead/timed-out
+	//    sessions while preserving sessions whose transcript.jsonl is actively being written.
+	fakeAG := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(fakeAG, "annotations"), 0o755)
+	aliveLog := filepath.Join(fakeAG, "brain", "conv-alive", ".system_generated", "logs", "transcript.jsonl")
+	_ = os.MkdirAll(filepath.Dir(aliveLog), 0o755)
+	_ = os.WriteFile(aliveLog, []byte(`{"step":1}`+"\n"), 0o644)
+
+	hub := NewCompanionHub(t.TempDir(), filepath.Join(fakeAG, "plugin_data", "iris-companion"))
+	hub.staleWorkingTTL = 100 * time.Millisecond
+
+	_, _ = hub.ApplyHook("PreInvocation", HookPayload{ConversationID: "conv-zombie"})
+	_, _ = hub.ApplyHook("PreInvocation", HookPayload{ConversationID: "conv-alive"})
+
+	// Backdate both sessions' hook timestamps past TTL, while conv-alive still has a fresh transcript mtime.
+	hub.mu.Lock()
+	oldTs := time.Now().Add(-5 * time.Second).UnixMilli()
+	hub.sessions["conv-zombie"].updatedAt = oldTs
+	hub.sessions["conv-alive"].updatedAt = oldTs
+	hub.mu.Unlock()
+
+	hub.reconcileActiveSessionsOnce(0)
+	hub.mu.RLock()
+	_, zombieStillActive := hub.activeConvs["conv-zombie"]
+	_, aliveStillActive := hub.activeConvs["conv-alive"]
+	hub.mu.RUnlock()
+	if zombieStillActive {
+		t.Fatalf("expected conv-zombie to be reaped without LS creds")
+	}
+	if !aliveStillActive {
+		t.Fatalf("expected conv-alive with fresh transcript.jsonl mtime to remain active")
+	}
+
+	// Now backdate conv-alive's transcript mtime too -> hub must settle cleanly to StateIdle!
+	past := time.Now().Add(-5 * time.Second)
+	_ = os.Chtimes(aliveLog, past, past)
+	hub.reconcileActiveSessionsOnce(0)
+	cur := hub.Current()
+	if cur.State != StateIdle || cur.ActiveCount != 0 {
+		t.Fatalf("expected hub to settle to idle with activeCount=0 after all zombies reaped, got state=%s active=%d", cur.State, cur.ActiveCount)
+	}
+}

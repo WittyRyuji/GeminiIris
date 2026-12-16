@@ -95,6 +95,7 @@ type CompanionHub struct {
 	pendingDoneTimers map[string]*time.Timer
 	doneSettleIn      time.Duration
 	doneDebounceIn    time.Duration
+	staleWorkingTTL   time.Duration
 	activeConvs       map[string]bool
 	sessions          map[string]*sessionEntry
 	lsAddr            string
@@ -123,6 +124,7 @@ func NewCompanionHub(pluginRoot, dataDir string) *CompanionHub {
 		history:           []StateEvent{initial},
 		doneSettleIn:      4800 * time.Millisecond,
 		doneDebounceIn:    1800 * time.Millisecond,
+		staleWorkingTTL:   6 * time.Minute,
 		activeConvs:       make(map[string]bool),
 		sessions:          make(map[string]*sessionEntry),
 		pendingDoneTimers: make(map[string]*time.Timer),
@@ -187,10 +189,111 @@ func (h *CompanionHub) StartReconciler(interval time.Duration) {
 	}()
 }
 
+// localConversationLastWriteMs returns the latest mtime (UnixMilli) across Antigravity's local
+// transcript and conversation DB files for convID, so long-running legitimate turns stay active
+// while dead/timed-out/interrupted conversations without Stop hooks are detected even without LS creds.
+func localConversationLastWriteMs(appDataDir, convID string) int64 {
+	if appDataDir == "" || convID == "" || convID == "_default" || strings.ContainsAny(convID, `/\..`) {
+		return 0
+	}
+	candidates := []string{
+		filepath.Join(appDataDir, "brain", convID, ".system_generated", "logs", "transcript.jsonl"),
+		filepath.Join(appDataDir, "conversations", convID+".db"),
+		filepath.Join(appDataDir, "conversations", convID+".db-wal"),
+	}
+	var latest int64
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			if ms := st.ModTime().UnixMilli(); ms > latest {
+				latest = ms
+			}
+		}
+	}
+	return latest
+}
+
+func (h *CompanionHub) reapStaleActiveSessionsOnce(nowMs int64) {
+	h.mu.RLock()
+	ttlMs := h.staleWorkingTTL.Milliseconds()
+	appDir := h.appDataDir
+	if ttlMs <= 0 || len(h.activeConvs) == 0 {
+		h.mu.RUnlock()
+		return
+	}
+	type cand struct {
+		id        string
+		updatedAt int64
+	}
+	cands := make([]cand, 0, len(h.activeConvs))
+	for id := range h.activeConvs {
+		var upd int64
+		if s, ok := h.sessions[id]; ok {
+			upd = s.updatedAt
+		}
+		cands = append(cands, cand{id: id, updatedAt: upd})
+	}
+	h.mu.RUnlock()
+
+	var staleIDs []string
+	for _, c := range cands {
+		lastMs := c.updatedAt
+		if fms := localConversationLastWriteMs(appDir, c.id); fms > lastMs {
+			lastMs = fms
+		}
+		if lastMs > 0 && nowMs-lastMs >= ttlMs {
+			staleIDs = append(staleIDs, c.id)
+		}
+	}
+	if len(staleIDs) == 0 {
+		return
+	}
+
+	h.mu.Lock()
+	reapedAny := false
+	for _, id := range staleIDs {
+		if !h.activeConvs[id] {
+			continue
+		}
+		// Re-check updatedAt under write lock in case a fresh hook just arrived.
+		if s, ok := h.sessions[id]; ok && nowMs-s.updatedAt < ttlMs {
+			continue
+		}
+		delete(h.activeConvs, id)
+		h.cancelPendingDoneLocked(id)
+		if s, ok := h.sessions[id]; ok && s.state == StateWorking {
+			s.state = StateIdle
+			s.detail = "待机中"
+		}
+		reapedAny = true
+	}
+	if !reapedAny {
+		h.mu.Unlock()
+		return
+	}
+	stillActive := len(h.activeConvs) > 0
+	otherErr := h.firstUnreadByStateLocked(StateError)
+	otherAsk := h.firstUnreadByStateLocked(StateAsking)
+	h.mu.Unlock()
+
+	if otherErr != nil {
+		h.publishFull(StateError, "stale_reaped", "", otherErr.detail, "", nil, otherErr.id)
+	} else if otherAsk != nil {
+		h.publishFull(StateAsking, "stale_reaped", "", otherAsk.detail, otherAsk.question, otherAsk.options, otherAsk.id)
+	} else if stillActive {
+		h.publishFull(StateWorking, "stale_reaped", "", "正在推演", "", nil, "")
+	} else {
+		h.publishFull(StateIdle, "stale_reaped", "", "待机中", "", nil, "")
+	}
+}
+
 func (h *CompanionHub) reconcileActiveSessionsOnce(grace time.Duration) {
 	nowMs := time.Now().UnixMilli()
 	graceMs := grace.Milliseconds()
 
+	// 1. Local activity-aware TTL zombie reaper: works even when hooks lack ANTIGRAVITY_LS_ADDRESS.
+	h.reapStaleActiveSessionsOnce(nowMs)
+
+	// 2. Authoritative ConversationService RPC reconciliation when LS credentials are present.
 	h.mu.RLock()
 	addr, token := h.lsAddr, h.csrfToken
 	if addr == "" || token == "" || len(h.activeConvs) == 0 {
@@ -227,6 +330,7 @@ func (h *CompanionHub) reconcileActiveSessionsOnce(grace time.Duration) {
 		if err != nil || resp == nil {
 			continue
 		}
+		statusCode := resp.StatusCode
 		var parsed struct {
 			Metadata struct {
 				ParentConversationID string `json:"parentConversationId"`
@@ -239,8 +343,32 @@ func (h *CompanionHub) reconcileActiveSessionsOnce(grace time.Duration) {
 				RunState string `json:"runState"`
 			} `json:"state"`
 		}
-		okDecode := resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&parsed) == nil
+		okDecode := statusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&parsed) == nil
 		_ = resp.Body.Close()
+
+		// Reap deleted conversations (404) cleanly to Idle instead of leaking forever.
+		if statusCode == http.StatusNotFound {
+			h.mu.Lock()
+			if h.activeConvs[id] {
+				delete(h.activeConvs, id)
+				h.cancelPendingDoneLocked(id)
+				delete(h.sessions, id)
+				stillActive := len(h.activeConvs) > 0
+				otherErr := h.firstUnreadByStateLocked(StateError)
+				otherAsk := h.firstUnreadByStateLocked(StateAsking)
+				h.mu.Unlock()
+				if otherErr != nil {
+					h.publishFull(StateError, "reconciled_deleted", "", otherErr.detail, "", nil, otherErr.id)
+				} else if otherAsk != nil {
+					h.publishFull(StateAsking, "reconciled_deleted", "", otherAsk.detail, otherAsk.question, otherAsk.options, otherAsk.id)
+				} else if !stillActive {
+					h.publishFull(StateIdle, "reconciled_deleted", "", "待机中", "", nil, "")
+				}
+			} else {
+				h.mu.Unlock()
+			}
+			continue
+		}
 		if !okDecode {
 			continue
 		}
@@ -256,7 +384,7 @@ func (h *CompanionHub) reconcileActiveSessionsOnce(grace time.Duration) {
 			resolvedTitle = truncateDetail(resolvedTitle, 28)
 		}
 
-		if parsed.State.RunState != "RUN_STATE_IDLE" {
+		if parsed.State.RunState == "RUN_STATE_RUNNING" || parsed.State.RunState == "" {
 			if resolvedTitle != "" {
 				h.mu.Lock()
 				if s, ok := h.sessions[id]; ok && (isAuth || !s.titleAuthoritative) {
@@ -1063,7 +1191,8 @@ func MapHookToState(eventName string, payload HookPayload) (CompanionState, stri
 		if strings.TrimSpace(payload.Error) != "" || strings.EqualFold(payload.TerminationReason, "ERROR") {
 			return StateError, "stop_error", "", truncateDetail(payload.Error, 96), true
 		}
-		if strings.EqualFold(payload.TerminationReason, "USER_CANCELED") {
+		upperReason := strings.ToUpper(strings.TrimSpace(payload.TerminationReason))
+		if strings.Contains(upperReason, "CANCEL") || strings.Contains(upperReason, "ABORT") || strings.Contains(upperReason, "INTERRUPT") {
 			return StateIdle, "user_canceled", "", "已取消", true
 		}
 		// If background tasks or subagents are still running (fullyIdle == false), stay Working instead of prematurely saying Done!
